@@ -5,64 +5,140 @@ struct RoutePlannerSheet: View {
     @Binding var start: CLLocationCoordinate2D?
     @Binding var end: CLLocationCoordinate2D?
     @Binding var isRouting: Bool
+    /// Shown inside the sheet. The app-wide alert lives on RootView and can't
+    /// appear while this sheet is up, so route errors used to vanish.
+    @Binding var message: String?
+    var routeLength: CLLocationDistance
+    var drawnPointCount: Int
+    var onPickStart: () -> Void
+    var onPickEnd: () -> Void
     var onBuild: () -> Void
     var onPlay: () -> Void
+    var onClear: () -> Void
     var onImportGPX: () -> Void
     var onExportGPX: () -> Void
-    var onUseDrawn: () -> Void
+    var onUseDrawn: (_ snapToRoads: Bool) -> Void
 
     @EnvironmentObject private var session: SpoofSession
+    @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Road route") {
-                    Button("Use current pin / spoof as start") {
-                        start = session.simulated ?? session.pin
+                if let message {
+                    Section {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(LocusTheme.statusWarn)
+                            .font(.subheadline)
                     }
-                    Button("Use current pin as end") {
-                        end = session.pin
+                }
+
+                if session.isFollowingRoute {
+                    Section("Following route") {
+                        ProgressView(value: session.routeProgress)
+                        Button(role: .destructive) {
+                            session.stopRoute()
+                        } label: {
+                            Label("Stop route (stay here)", systemImage: "stop.fill")
+                        }
                     }
-                    LabeledContent("Start") {
-                        Text(coordText(start)).font(.caption.monospaced())
+                }
+
+                Section("Travel mode") {
+                    Picker("Mode", selection: $session.travelMode) {
+                        ForEach(TravelMode.allCases) { mode in
+                            Image(systemName: mode.icon).tag(mode)
+                        }
                     }
-                    LabeledContent("End") {
-                        Text(coordText(end)).font(.caption.monospaced())
-                    }
+                    .pickerStyle(.segmented)
+                    .disabled(session.isFollowingRoute)
+                }
+
+                Section {
+                    pointRow(
+                        title: "Start",
+                        value: start,
+                        placeholder: session.simulated != nil ? "Current spoof location" : "Your real location",
+                        tint: .green,
+                        onPick: onPickStart,
+                        onReset: start == nil ? nil : { start = nil }
+                    )
+                    pointRow(
+                        title: "End",
+                        value: end,
+                        placeholder: session.pin != nil ? "Dropped pin" : "Not set",
+                        tint: .red,
+                        onPick: onPickEnd,
+                        onReset: end == nil ? nil : { end = nil }
+                    )
                     Button {
+                        message = nil
                         onBuild()
                     } label: {
-                        if isRouting {
-                            ProgressView()
-                        } else {
-                            Label("Build walk/drive route on roads", systemImage: "road.lanes")
+                        HStack {
+                            Label("Build \(session.travelMode == .drive ? "driving" : "walking") route", systemImage: "road.lanes")
+                            Spacer()
+                            if isRouting { ProgressView() }
                         }
                     }
                     .disabled(isRouting)
+                } header: {
+                    Text("Road route")
+                } footer: {
+                    Text("Tap a row's map button, then tap the map to place that point.")
                 }
 
-                Section("Play / draw / GPX") {
-                    Button {
-                        onUseDrawn()
-                    } label: {
-                        Label("Use drawn path from map", systemImage: "pencil.tip")
+                if routeLength > 0 {
+                    Section("Route") {
+                        LabeledContent("Distance", value: formatDistance(routeLength))
+                        LabeledContent("Time at \(session.travelMode.title.lowercased()) speed",
+                                       value: formatDuration(session.travelMode.estimatedDuration(for: routeLength)))
+                        Button {
+                            message = nil
+                            onPlay()
+                        } label: {
+                            Label(session.isFollowingRoute ? "Restart route" : "Follow route", systemImage: "play.fill")
+                        }
+                        .disabled(!pairing.hasPairingFile)
+                        Button(role: .destructive, action: onClear) {
+                            Label("Clear route", systemImage: "trash")
+                        }
                     }
-                    Button(action: onPlay) {
-                        Label("Follow route", systemImage: "play.fill")
+                }
+
+                Section {
+                    if drawnPointCount >= 2 {
+                        Button {
+                            message = nil
+                            onUseDrawn(true)
+                        } label: {
+                            Label("Snap drawn path to roads", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                        }
+                        .disabled(isRouting)
+                        Button {
+                            message = nil
+                            onUseDrawn(false)
+                        } label: {
+                            Label("Use drawn path as straight lines", systemImage: "pencil.tip")
+                        }
+                    } else {
+                        Text("Tap the pencil on the map, then tap points to draw a path (\(drawnPointCount) so far).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
+                } header: {
+                    Text("Drawn path")
+                }
+
+                Section("GPX") {
                     Button(action: onImportGPX) {
                         Label("Import GPX", systemImage: "square.and.arrow.down")
                     }
                     Button(action: onExportGPX) {
                         Label("Export GPX", systemImage: "square.and.arrow.up")
                     }
-                }
-
-                Section {
-                    Text("Routes follow Apple Maps roads/footpaths for the selected travel mode. Speed gets light random variation so motion looks less robotic.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    .disabled(routeLength <= 0)
                 }
             }
             .navigationTitle("Routes")
@@ -74,8 +150,49 @@ struct RoutePlannerSheet: View {
         }
     }
 
-    private func coordText(_ c: CLLocationCoordinate2D?) -> String {
-        guard let c else { return "—" }
-        return String(format: "%.5f, %.5f", c.latitude, c.longitude)
+    private func pointRow(
+        title: String,
+        value: CLLocationCoordinate2D?,
+        placeholder: String,
+        tint: Color,
+        onPick: @escaping () -> Void,
+        onReset: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "flag.fill").foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(value.map(coordText) ?? placeholder)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let onReset {
+                Button(action: onReset) {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Reset \(title.lowercased())")
+            }
+            Button(action: onPick) {
+                Image(systemName: "mappin.and.ellipse")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("Pick \(title.lowercased()) on map")
+        }
+    }
+
+    private func coordText(_ c: CLLocationCoordinate2D) -> String {
+        String(format: "%.5f, %.5f", c.latitude, c.longitude)
+    }
+
+    private func formatDistance(_ meters: CLLocationDistance) -> String {
+        Measurement(value: meters, unit: UnitLength.meters)
+            .formatted(.measurement(width: .abbreviated, usage: .road))
+    }
+
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, fractionalPart: .hide))
     }
 }

@@ -27,6 +27,10 @@ struct MapHomeView: View {
     /// Apple's alternatives for the last road route; empty for drawn/GPX routes.
     @State private var routeOptions: [RouteBuilder.RouteOption] = []
     @State private var selectedRouteID: UUID?
+    /// True when the route came from drawing or GPX; From/To edits replace it.
+    @State private var customRoute = false
+    @State private var routeStartName: String?
+    @State private var routeEndName: String?
     @State private var pinSelected = false
     @State private var isDraggingPin = false
     @State private var suppressNextMapTap = false
@@ -150,33 +154,46 @@ struct MapHomeView: View {
         }
         .sheet(isPresented: $showRouteSheet) {
             RoutePlannerSheet(
-                start: $routeStart,
-                end: $routeEnd,
-                isRouting: $isRouting,
+                fromTitle: routeStart == nil
+                    ? (session.simulated != nil ? "Current spoof location" : "My location")
+                    : (routeStartName ?? coordText(routeStart!)),
+                fromIsDefault: routeStart == nil,
+                toTitle: toTitle,
+                isRouting: isRouting,
                 message: $routeMessage,
+                isCustomRoute: customRoute,
                 routeLength: RouteBuilder.length(of: routeCoords),
                 followSpeed: followSpeed,
                 routeOptions: routeOptions,
                 selectedRouteID: selectedRouteID,
+                onPickFrom: { beginPicking(.start) },
+                onResetFrom: {
+                    routeStart = nil
+                    routeStartName = nil
+                    customRoute = false
+                },
+                onPickTo: { beginPicking(.end) },
+                onSwap: swapEndpoints,
                 onSelectRoute: selectRoute,
-                drawnPointCount: drawnPath.count,
-                onPickStart: { beginPicking(.start) },
-                onPickEnd: { beginPicking(.end) },
-                onBuild: buildRoadRoute,
-                onPlay: playRoute,
-                onClear: clearRoute,
+                onStart: playRoute,
+                onDraw: beginDrawing,
                 onImportGPX: { showGPXImporter = true },
                 onExportGPX: exportGPX,
-                onUseDrawn: useDrawnPath
+                onClear: clearRoute
             )
+            // Re-route automatically whenever From, To or the mode changes.
+            .task(id: routeKey) {
+                autoBuildRoute()
+            }
             // Lives inside the sheet: MapHomeView can't present a file picker
-            // while it is already presenting this sheet, so Import did nothing.
+            // while it is already presenting this sheet.
             .fileImporter(isPresented: $showGPXImporter, allowedContentTypes: [.xml, .data], allowsMultipleSelection: false) { result in
                 if case .success(let urls) = result, let url = urls.first {
                     importGPX(url)
                 }
             }
             .presentationDetents([.medium, .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
     }
 
@@ -184,12 +201,18 @@ struct MapHomeView: View {
         guard let coord = proxy.convert(point, from: .local) else { return }
         if let target = routePickTarget {
             switch target {
-            case .start: routeStart = coord
-            case .end: routeEnd = coord
+            case .start:
+                routeStart = coord
+                routeStartName = nil
+            case .end:
+                routeEnd = coord
+                routeEndName = nil
             }
+            customRoute = false
             routePickTarget = nil
             routeMessage = nil
             showRouteSheet = true
+            lookUpName(for: coord, target: target)
             return
         }
         if drawMode {
@@ -213,6 +236,8 @@ struct MapHomeView: View {
 
             if let target = routePickTarget {
                 pickBanner(target)
+            } else if drawMode {
+                drawBanner
             } else if session.isFollowingRoute {
                 routeProgressBanner
             }
@@ -313,6 +338,43 @@ struct MapHomeView: View {
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
+    private var drawBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "pencil.tip")
+                .foregroundStyle(LocusTheme.accentSecondary)
+            Text(drawnPath.isEmpty ? "Tap points along your path" : "\(drawnPath.count) points")
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 0)
+            if !drawnPath.isEmpty {
+                Button {
+                    drawnPath.removeLast()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Undo last point")
+            }
+            Button("Cancel") {
+                drawMode = false
+                drawnPath.removeAll()
+                showRouteSheet = true
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            Button("Done") {
+                finishDrawing()
+            }
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(LocusTheme.accent)
+            .disabled(drawnPath.count < 2)
+        }
+        .font(.subheadline)
+        .padding(12)
+        .locusGlass(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
     private var routeProgressBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: session.travelMode.icon)
@@ -340,14 +402,10 @@ struct MapHomeView: View {
             }
             chromeIconButton("point.topleft.down.to.point.bottomright.curvepath") {
                 routePickTarget = nil
+                drawMode = false
+                drawnPath.removeAll()
                 showRouteSheet = true
             }
-            chromeIconButton(drawMode ? "pencil.tip.crop.circle.badge.minus" : "pencil.tip.crop.circle") {
-                drawMode.toggle()
-                routePickTarget = nil
-                if !drawMode { drawnPath.removeAll() }
-            }
-            .foregroundStyle(drawMode ? LocusTheme.accentSecondary : .primary)
 
             if session.pin != nil {
                 chromeIconButton("star.circle") {
@@ -448,15 +506,37 @@ struct MapHomeView: View {
         showRouteSheet = false
     }
 
-    private func buildRoadRoute() {
-        // Start: explicit point → current spoof → real GPS. Never fall back to the
-        // dropped pin, which is also the default end (start == end → no route).
-        guard let start = routeStart ?? session.simulated ?? session.realCoordinate else {
-            routeMessage = "Pick a start point on the map (real location isn't available yet)."
+    /// Resolved destination: explicit "To" point, else the dropped pin.
+    private var routeDestination: CLLocationCoordinate2D? {
+        routeEnd ?? session.pin
+    }
+
+    private var toTitle: String? {
+        if let routeEnd { return routeEndName ?? coordText(routeEnd) }
+        guard session.pin != nil else { return nil }
+        return pinPlaceName ?? "Dropped pin"
+    }
+
+    /// Identity of the A → B request. "Current location" is a fixed token, not
+    /// coordinates, so a moving spoof doesn't trigger endless re-routing.
+    private var routeKey: String {
+        let from = routeStart.map(coordText) ?? "here"
+        let to = routeDestination.map(coordText) ?? "none"
+        return "\(from)|\(to)|\(session.travelMode.rawValue)|\(customRoute)"
+    }
+
+    private func autoBuildRoute() {
+        guard !customRoute, !session.isFollowingRoute else { return }
+        guard let end = routeDestination else {
+            routeBuildTask?.cancel()
+            isRouting = false
+            routeOptions = []
+            selectedRouteID = nil
+            routeCoords = []
             return
         }
-        guard let end = routeEnd ?? session.pin else {
-            routeMessage = "Pick an end point on the map or drop a pin first."
+        guard let start = routeStart ?? session.simulated ?? session.realCoordinate else {
+            routeMessage = "Your location isn't available yet. Tap From to choose a start point."
             return
         }
         let mode = session.travelMode
@@ -471,11 +551,86 @@ struct MapHomeView: View {
                 selectRoute(options[0].id)
             } catch is CancellationError {
                 // Superseded by a newer request.
+            } catch RouteBuilder.RouteError.samePlace {
+                // Already there: nothing to route, no need to nag.
+                routeOptions = []
+                selectedRouteID = nil
+                routeCoords = []
             } catch {
                 routeMessage = error.localizedDescription
             }
             if !Task.isCancelled { isRouting = false }
         }
+    }
+
+    private func swapEndpoints() {
+        guard let destination = routeDestination else { return }
+        let newEnd = routeStart ?? session.simulated ?? session.realCoordinate
+        let newEndName = routeStart == nil ? nil : routeStartName
+        routeStart = destination
+        routeStartName = routeEnd == nil ? pinPlaceName : routeEndName
+        routeEnd = newEnd
+        routeEndName = newEndName
+        customRoute = false
+    }
+
+    private func beginDrawing() {
+        routePickTarget = nil
+        drawnPath.removeAll()
+        drawMode = true
+        showRouteSheet = false
+    }
+
+    /// Snaps the drawn path to roads; falls back to straight lines if Apple
+    /// can't route it (too many points, off-road taps).
+    private func finishDrawing() {
+        let points = drawnPath
+        guard points.count >= 2 else { return }
+        let mode = session.travelMode
+        drawMode = false
+        drawnPath.removeAll()
+        customRoute = true
+        routeBuildTask?.cancel()
+        routeMessage = nil
+        isRouting = true
+        showRouteSheet = true
+        routeBuildTask = Task { @MainActor in
+            do {
+                let coords = try await RouteBuilder.roadRoute(through: points, mode: mode)
+                guard !Task.isCancelled else { return }
+                setRoute(coords)
+            } catch is CancellationError {
+                return
+            } catch {
+                setRoute(points)
+                routeMessage = "Couldn't snap to roads, using straight lines."
+            }
+            isRouting = false
+        }
+    }
+
+    private func lookUpName(for coordinate: CLLocationCoordinate2D, target: RoutePickTarget) {
+        Task { @MainActor in
+            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first else { return }
+            let name = [placemark.name, placemark.locality]
+                .compactMap { $0 }
+                .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+                .joined(separator: ", ")
+            guard !name.isEmpty else { return }
+            switch target {
+            case .start where routeStart.map(coordText) == coordText(coordinate):
+                routeStartName = name
+            case .end where routeEnd.map(coordText) == coordText(coordinate):
+                routeEndName = name
+            default:
+                break
+            }
+        }
+    }
+
+    private func coordText(_ c: CLLocationCoordinate2D) -> String {
+        String(format: "%.5f, %.5f", c.latitude, c.longitude)
     }
 
     private func selectRoute(_ id: UUID) {
@@ -494,49 +649,6 @@ struct MapHomeView: View {
         return option.averageSpeed
     }
 
-    private func useDrawnPath(snapToRoads: Bool) {
-        let points = drawnPath
-        guard points.count >= 2 else {
-            routeMessage = "Draw at least two points first."
-            return
-        }
-        if snapToRoads {
-            let mode = session.travelMode
-            runRouting {
-                try await RouteBuilder.roadRoute(through: points, mode: mode)
-            } onSuccess: {
-                drawnPath.removeAll()
-                drawMode = false
-            }
-        } else {
-            setRoute(points)
-            drawnPath.removeAll()
-            drawMode = false
-        }
-    }
-
-    private func runRouting(
-        _ work: @escaping () async throws -> [CLLocationCoordinate2D],
-        onSuccess: @escaping () -> Void = {}
-    ) {
-        routeBuildTask?.cancel()
-        routeMessage = nil
-        isRouting = true
-        routeBuildTask = Task { @MainActor in
-            do {
-                let coords = try await work()
-                guard !Task.isCancelled else { return }
-                setRoute(coords)
-                onSuccess()
-            } catch is CancellationError {
-                // Superseded by a newer request.
-            } catch {
-                routeMessage = error.localizedDescription
-            }
-            if !Task.isCancelled { isRouting = false }
-        }
-    }
-
     private func setRoute(_ coords: [CLLocationCoordinate2D]) {
         routeOptions = []
         selectedRouteID = nil
@@ -553,6 +665,9 @@ struct MapHomeView: View {
         selectedRouteID = nil
         routeStart = nil
         routeEnd = nil
+        routeStartName = nil
+        routeEndName = nil
+        customRoute = false
         routeMessage = nil
     }
 
@@ -571,8 +686,14 @@ struct MapHomeView: View {
         // so Follow always plays exactly the blue line shown on the map.
         let path = routeCoords
         guard path.count >= 2 else {
-            routeMessage = "Build, draw or import a route first."
+            routeMessage = "Choose where to go first."
             return
+        }
+        // The spoof moves the pin while following; pin the destination down so
+        // it doesn't count as a new "To" and trigger a re-route afterwards.
+        if routeEnd == nil, let pin = session.pin, !customRoute {
+            routeEnd = pin
+            routeEndName = pinPlaceName
         }
         session.followRoute(path, speed: followSpeed, pairing: pairing)
         if session.isFollowingRoute {
@@ -591,6 +712,9 @@ struct MapHomeView: View {
             drawMode = false
             routeStart = nil
             routeEnd = nil
+            routeStartName = nil
+            routeEndName = nil
+            customRoute = true
             setRoute(coords)
             if let first = coords.first {
                 session.pin = first

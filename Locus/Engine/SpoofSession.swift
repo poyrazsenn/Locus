@@ -39,9 +39,16 @@ enum TravelMode: String, CaseIterable, Identifiable {
 
     var mkTransportType: MKDirectionsTransportType {
         switch self {
-        case .walk, .run: return .walking
-        case .cycle, .drive: return .automobile
+        // MapKit has no cycling directions. Car routes send bikes onto motorways,
+        // so cycling uses footpath/street routing instead.
+        case .walk, .run, .cycle: return .walking
+        case .drive: return .automobile
         }
+    }
+
+    /// Rough travel time for `meters` at this mode's base speed.
+    func estimatedDuration(for meters: CLLocationDistance) -> TimeInterval {
+        meters / baseSpeed
     }
 }
 
@@ -78,6 +85,9 @@ final class SpoofSession: ObservableObject {
     @Published var lastError: String?
     @Published var isBusy = false
     @Published var joystickActive = false
+    @Published var isFollowingRoute = false
+    /// 0...1 along the route currently being followed.
+    @Published var routeProgress: Double = 0
 
     @Published var favorites: [SavedPlace] = []
     @Published var recents: [SavedPlace] = []
@@ -109,13 +119,15 @@ final class SpoofSession: ObservableObject {
             lastError = "Import an RPPairing file in Settings first."
             return
         }
+        // A manual teleport wins over a running route; otherwise the route
+        // task keeps dragging the spoof back onto its path.
+        stopRoute()
         pin = coordinate
         apply(coordinate, pairing: pairing, markRecent: true)
     }
 
     func stop(pairing: PairingStore) {
-        routeTask?.cancel()
-        routeTask = nil
+        stopRoute()
         stopJoystick()
         stopResend()
         stopHealth()
@@ -157,6 +169,7 @@ final class SpoofSession: ObservableObject {
             lastError = "Drop a pin or teleport somewhere before using the joystick."
             return
         }
+        stopRoute()
         if simulated == nil {
             apply(start, pairing: pairing, markRecent: false)
         }
@@ -180,40 +193,89 @@ final class SpoofSession: ObservableObject {
         joystickTimer = nil
     }
 
-    func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore) {
-        guard pairing.hasPairingFile, coordinates.count >= 2 else { return }
+    func stopRoute() {
         routeTask?.cancel()
+        routeTask = nil
+        isFollowingRoute = false
+    }
+
+    /// Moves the spoof along `coordinates` at the current travel mode's speed.
+    ///
+    /// Position is driven by distance travelled over real elapsed time, so the
+    /// speed stays correct no matter how densely the path is sampled or how long
+    /// each `LocationEngine.set` call takes. While the tunnel is dropped the route
+    /// pauses instead of skipping ahead.
+    /// `speed` overrides the travel mode's base speed (e.g. Apple's average speed
+    /// for a driving route, so highways aren't crawled at city pace).
+    func followRoute(
+        _ coordinates: [CLLocationCoordinate2D],
+        speed customSpeed: CLLocationSpeed? = nil,
+        pairing: PairingStore
+    ) {
+        guard pairing.hasPairingFile else {
+            lastError = "Import an RPPairing file in Settings first."
+            return
+        }
+        let path = RouteBuilder.removingDuplicates(coordinates)
+        let cumulative = RouteBuilder.cumulativeDistances(path)
+        guard path.count >= 2, let total = cumulative.last, total > 1 else {
+            lastError = "This route is too short to follow."
+            return
+        }
+
+        stopRoute()
         stopJoystick()
-        let mode = travelMode
-        routeTask = Task { [weak self] in
-            guard let self else { return }
-            var previous = coordinates[0]
-            await MainActor.run {
-                self.apply(previous, pairing: pairing, markRecent: true)
-            }
-            for next in coordinates.dropFirst() {
-                if Task.isCancelled { break }
-                let distance = CLLocation(latitude: previous.latitude, longitude: previous.longitude)
-                    .distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude))
-                var speed = mode.baseSpeed * Double.random(in: 0.88...1.12)
-                speed = max(0.8, speed)
-                let stepMeters: CLLocationDistance = min(12, max(4, speed * 0.5))
-                let steps = max(1, Int(ceil(distance / stepMeters)))
-                for i in 1...steps {
-                    if Task.isCancelled { break }
-                    let t = Double(i) / Double(steps)
-                    let coord = CLLocationCoordinate2D(
-                        latitude: previous.latitude + (next.latitude - previous.latitude) * t,
-                        longitude: previous.longitude + (next.longitude - previous.longitude) * t
-                    )
-                    let delay = stepMeters / speed
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    await MainActor.run {
-                        self.apply(coord, pairing: pairing, markRecent: false)
-                    }
+        let baseSpeed = customSpeed.map { min(max($0, 1), 40) } ?? travelMode.baseSpeed
+
+        apply(path[0], pairing: pairing, markRecent: true)
+        guard case .active = status else { return }
+
+        isFollowingRoute = true
+        routeProgress = 0
+
+        routeTask = Task { @MainActor [weak self] in
+            let tick: TimeInterval = 0.5
+            var travelled: CLLocationDistance = 0
+            var segment = 0
+            var speed = baseSpeed
+            var lastTick = Date()
+
+            while travelled < total {
+                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+
+                let now = Date()
+                // Cap so a long suspension doesn't turn into a jump across town.
+                let dt = min(now.timeIntervalSince(lastTick), 3)
+                lastTick = now
+
+                // Tunnel down: hold position; the health timer reconnects.
+                if case .dropped = self.status { continue }
+
+                // Ease toward a new random target so speed drifts instead of jittering.
+                let target = baseSpeed * Double.random(in: 0.85...1.15)
+                speed += (target - speed) * 0.25
+                travelled = min(total, travelled + speed * dt)
+
+                while segment < path.count - 2, cumulative[segment + 1] < travelled {
+                    segment += 1
                 }
-                previous = next
+                let a = path[segment]
+                let b = path[segment + 1]
+                let length = cumulative[segment + 1] - cumulative[segment]
+                let t = length > 0 ? min(1, max(0, (travelled - cumulative[segment]) / length)) : 1
+                let coord = CLLocationCoordinate2D(
+                    latitude: a.latitude + (b.latitude - a.latitude) * t,
+                    longitude: a.longitude + (b.longitude - a.longitude) * t
+                )
+                self.apply(coord, pairing: pairing, markRecent: false)
+                self.routeProgress = travelled / total
             }
+
+            guard let self, !Task.isCancelled else { return }
+            self.routeProgress = 1
+            self.isFollowingRoute = false
+            self.routeTask = nil
         }
     }
 

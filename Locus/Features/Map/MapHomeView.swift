@@ -644,6 +644,7 @@ struct MapHomeView: View {
     /// roads); other modes keep their own pace.
     private var followSpeed: CLLocationSpeed? {
         guard session.travelMode == .drive,
+              session.customSpeedsKmh[TravelMode.drive.rawValue] == nil,
               let option = routeOptions.first(where: { $0.id == selectedRouteID }),
               option.averageSpeed > 0 else { return nil }
         return option.averageSpeed

@@ -91,6 +91,8 @@ final class SpoofSession: ObservableObject {
 
     @Published var favorites: [SavedPlace] = []
     @Published var recents: [SavedPlace] = []
+    /// User-chosen speeds per travel mode, in km/h (missing = mode default).
+    @Published private(set) var customSpeedsKmh: [String: Double] = [:]
 
     private var resendTimer: Timer?
     private var healthTimer: Timer?
@@ -102,10 +104,39 @@ final class SpoofSession: ObservableObject {
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
+    private let speedsKey = "locus.speedsKmh"
+    static let speedRangeKmh: ClosedRange<Double> = 1...1000
 
     init() {
         favorites = SavedPlace.load(key: favoritesKey)
         recents = SavedPlace.load(key: recentsKey)
+        customSpeedsKmh = (UserDefaults.standard.dictionary(forKey: speedsKey) as? [String: Double]) ?? [:]
+    }
+
+    // MARK: - Speed
+
+    func defaultSpeedKmh(for mode: TravelMode) -> Double {
+        (mode.baseSpeed * 3.6).rounded()
+    }
+
+    func speedKmh(for mode: TravelMode) -> Double {
+        customSpeedsKmh[mode.rawValue] ?? defaultSpeedKmh(for: mode)
+    }
+
+    func setSpeedKmh(_ value: Double, for mode: TravelMode) {
+        let clamped = min(max(value, Self.speedRangeKmh.lowerBound), Self.speedRangeKmh.upperBound)
+        customSpeedsKmh[mode.rawValue] = clamped
+        UserDefaults.standard.set(customSpeedsKmh, forKey: speedsKey)
+    }
+
+    func resetSpeed(for mode: TravelMode) {
+        customSpeedsKmh.removeValue(forKey: mode.rawValue)
+        UserDefaults.standard.set(customSpeedsKmh, forKey: speedsKey)
+    }
+
+    /// Speed of the selected mode in meters per second.
+    var currentSpeed: CLLocationSpeed {
+        speedKmh(for: travelMode) / 3.6
     }
 
     var isSpoofing: Bool {
@@ -225,7 +256,12 @@ final class SpoofSession: ObservableObject {
 
         stopRoute()
         stopJoystick()
-        let baseSpeed = customSpeed.map { min(max($0, 1), 40) } ?? travelMode.baseSpeed
+        // Speed priority: the user's own km/h for this mode, then Apple's average
+        // speed for the chosen road (driving), then the mode's default.
+        let userSetSpeed = customSpeedsKmh[travelMode.rawValue] != nil
+        let baseSpeed = userSetSpeed
+            ? currentSpeed
+            : (customSpeed.map { min(max($0, 1), 40) } ?? currentSpeed)
 
         apply(path[0], pairing: pairing, markRecent: true)
         guard case .active = status else { return }
@@ -391,7 +427,7 @@ final class SpoofSession: ObservableObject {
         guard magnitude > 0.08 else { return }
         let nx = joystickVector.dx / magnitude
         let ny = -joystickVector.dy / magnitude
-        let speed = travelMode.baseSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
+        let speed = currentSpeed * min(1.0, magnitude) * Double.random(in: 0.9...1.1)
         let dt = 0.25
         let meters = speed * dt
         let next = offset(coordinate: current, eastMeters: nx * meters, northMeters: ny * meters)

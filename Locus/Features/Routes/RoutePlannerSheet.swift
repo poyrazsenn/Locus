@@ -196,7 +196,7 @@ struct RoutePlannerSheet: View {
                     Image(systemName: "play.fill")
                     Text("Start")
                     if routeLength > 0 {
-                        Text("· \(formatDistance(routeLength)) · \(formatDuration(routeLength / (followSpeed ?? session.travelMode.baseSpeed)))")
+                        Text("· \(formatDistance(routeLength)) · \(formatDuration(routeLength / (followSpeed ?? session.currentSpeed)))")
                             .fontWeight(.regular)
                     }
                 }

@@ -24,6 +24,9 @@ struct MapHomeView: View {
     @State private var routeMessage: String?
     @State private var routePickTarget: RoutePickTarget?
     @State private var routeBuildTask: Task<Void, Never>?
+    /// Apple's alternatives for the last road route; empty for drawn/GPX routes.
+    @State private var routeOptions: [RouteBuilder.RouteOption] = []
+    @State private var selectedRouteID: UUID?
     @State private var pinSelected = false
     @State private var isDraggingPin = false
     @State private var suppressNextMapTap = false
@@ -101,6 +104,10 @@ struct MapHomeView: View {
                             }
                         }
                     }
+                    ForEach(routeOptions.filter { $0.id != selectedRouteID }) { option in
+                        MapPolyline(coordinates: option.coordinates)
+                            .stroke(Color.gray.opacity(0.7), lineWidth: 4)
+                    }
                     if routeCoords.count > 1 {
                         MapPolyline(coordinates: routeCoords)
                             .stroke(LocusTheme.accent, lineWidth: 5)
@@ -148,6 +155,10 @@ struct MapHomeView: View {
                 isRouting: $isRouting,
                 message: $routeMessage,
                 routeLength: RouteBuilder.length(of: routeCoords),
+                followSpeed: followSpeed,
+                routeOptions: routeOptions,
+                selectedRouteID: selectedRouteID,
+                onSelectRoute: selectRoute,
                 drawnPointCount: drawnPath.count,
                 onPickStart: { beginPicking(.start) },
                 onPickEnd: { beginPicking(.end) },
@@ -449,9 +460,38 @@ struct MapHomeView: View {
             return
         }
         let mode = session.travelMode
-        runRouting {
-            try await RouteBuilder.roadRoute(from: start, to: end, mode: mode)
+        routeBuildTask?.cancel()
+        routeMessage = nil
+        isRouting = true
+        routeBuildTask = Task { @MainActor in
+            do {
+                let options = try await RouteBuilder.roadRoutes(from: start, to: end, mode: mode)
+                guard !Task.isCancelled else { return }
+                routeOptions = options
+                selectRoute(options[0].id)
+            } catch is CancellationError {
+                // Superseded by a newer request.
+            } catch {
+                routeMessage = error.localizedDescription
+            }
+            if !Task.isCancelled { isRouting = false }
         }
+    }
+
+    private func selectRoute(_ id: UUID) {
+        guard let option = routeOptions.first(where: { $0.id == id }) else { return }
+        selectedRouteID = id
+        routeCoords = option.coordinates
+        frame(routeOptions.flatMap(\.coordinates))
+    }
+
+    /// Driving follows Apple's average speed for the chosen road (faster on main
+    /// roads); other modes keep their own pace.
+    private var followSpeed: CLLocationSpeed? {
+        guard session.travelMode == .drive,
+              let option = routeOptions.first(where: { $0.id == selectedRouteID }),
+              option.averageSpeed > 0 else { return nil }
+        return option.averageSpeed
     }
 
     private func useDrawnPath(snapToRoads: Bool) {
@@ -498,6 +538,8 @@ struct MapHomeView: View {
     }
 
     private func setRoute(_ coords: [CLLocationCoordinate2D]) {
+        routeOptions = []
+        selectedRouteID = nil
         routeCoords = coords
         frame(coords)
     }
@@ -507,6 +549,8 @@ struct MapHomeView: View {
         isRouting = false
         session.stopRoute()
         routeCoords.removeAll()
+        routeOptions = []
+        selectedRouteID = nil
         routeStart = nil
         routeEnd = nil
         routeMessage = nil
@@ -530,7 +574,7 @@ struct MapHomeView: View {
             routeMessage = "Build, draw or import a route first."
             return
         }
-        session.followRoute(path, pairing: pairing)
+        session.followRoute(path, speed: followSpeed, pairing: pairing)
         if session.isFollowingRoute {
             showRouteSheet = false
         } else if let error = session.lastError {

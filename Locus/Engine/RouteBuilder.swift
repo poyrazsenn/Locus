@@ -23,20 +23,42 @@ enum RouteBuilder {
     /// MapKit throttles directions requests (~50/min), so cap snapped waypoints.
     static let maxSnapWaypoints = 25
 
-    /// Road / footpath route between two points. Returns the full polyline; the
-    /// route follower interpolates by distance, so no pre-sampling is needed.
-    static func roadRoute(
+    /// One route Apple Maps suggested between two points.
+    struct RouteOption: Identifiable {
+        let id = UUID()
+        /// Main road the route uses, e.g. "D-100" (from MKRoute.name).
+        let name: String
+        let coordinates: [CLLocationCoordinate2D]
+        let distance: CLLocationDistance
+        /// Apple's estimate for this route, in seconds.
+        let expectedTravelTime: TimeInterval
+
+        /// Apple's average speed (m/s). Main roads/highways score higher than
+        /// back streets, so this is also used as the follow speed when driving.
+        var averageSpeed: CLLocationSpeed {
+            expectedTravelTime > 0 ? distance / expectedTravelTime : 0
+        }
+    }
+
+    /// All routes Apple Maps offers between two points, fastest first.
+    ///
+    /// Only the first route used to be requested, and for short trips Apple
+    /// sometimes ranks a cut-through over back streets first. Asking for
+    /// alternates lets the user pick the main-road option.
+    static func roadRoutes(
         from start: CLLocationCoordinate2D,
         to end: CLLocationCoordinate2D,
         mode: TravelMode
-    ) async throws -> [CLLocationCoordinate2D] {
+    ) async throws -> [RouteOption] {
         guard distance(start, end) > 5 else { throw RouteError.samePlace }
 
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
         request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
         request.transportType = mode.mkTransportType
-        request.requestsAlternateRoutes = false
+        request.requestsAlternateRoutes = true
+        request.highwayPreference = .any
+        request.tollPreference = .any
 
         let response: MKDirections.Response
         do {
@@ -44,8 +66,27 @@ enum RouteBuilder {
         } catch let error as MKError where error.code == .directionsNotFound {
             throw RouteError.noRoute(mode)
         }
-        guard let route = response.routes.first else { throw RouteError.noRoute(mode) }
-        return coordinates(of: route.polyline)
+        let options = response.routes.map { route in
+            RouteOption(
+                name: route.name,
+                coordinates: coordinates(of: route.polyline),
+                distance: route.distance,
+                expectedTravelTime: route.expectedTravelTime
+            )
+        }
+        .sorted { $0.expectedTravelTime < $1.expectedTravelTime }
+        guard !options.isEmpty else { throw RouteError.noRoute(mode) }
+        return options
+    }
+
+    /// Fastest road / footpath route between two points (full polyline; the
+    /// route follower interpolates by distance, so no pre-sampling is needed).
+    static func roadRoute(
+        from start: CLLocationCoordinate2D,
+        to end: CLLocationCoordinate2D,
+        mode: TravelMode
+    ) async throws -> [CLLocationCoordinate2D] {
+        try await roadRoutes(from: start, to: end, mode: mode)[0].coordinates
     }
 
     /// Snaps a hand-drawn path to roads by routing between each pair of taps.

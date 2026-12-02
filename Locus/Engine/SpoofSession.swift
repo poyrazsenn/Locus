@@ -205,7 +205,13 @@ final class SpoofSession: ObservableObject {
     /// speed stays correct no matter how densely the path is sampled or how long
     /// each `LocationEngine.set` call takes. While the tunnel is dropped the route
     /// pauses instead of skipping ahead.
-    func followRoute(_ coordinates: [CLLocationCoordinate2D], pairing: PairingStore) {
+    /// `speed` overrides the travel mode's base speed (e.g. Apple's average speed
+    /// for a driving route, so highways aren't crawled at city pace).
+    func followRoute(
+        _ coordinates: [CLLocationCoordinate2D],
+        speed customSpeed: CLLocationSpeed? = nil,
+        pairing: PairingStore
+    ) {
         guard pairing.hasPairingFile else {
             lastError = "Import an RPPairing file in Settings first."
             return
@@ -219,7 +225,7 @@ final class SpoofSession: ObservableObject {
 
         stopRoute()
         stopJoystick()
-        let mode = travelMode
+        let baseSpeed = customSpeed.map { min(max($0, 1), 40) } ?? travelMode.baseSpeed
 
         apply(path[0], pairing: pairing, markRecent: true)
         guard case .active = status else { return }
@@ -231,7 +237,7 @@ final class SpoofSession: ObservableObject {
             let tick: TimeInterval = 0.5
             var travelled: CLLocationDistance = 0
             var segment = 0
-            var speed = mode.baseSpeed
+            var speed = baseSpeed
             var lastTick = Date()
 
             while travelled < total {
@@ -247,7 +253,7 @@ final class SpoofSession: ObservableObject {
                 if case .dropped = self.status { continue }
 
                 // Ease toward a new random target so speed drifts instead of jittering.
-                let target = mode.baseSpeed * Double.random(in: 0.85...1.15)
+                let target = baseSpeed * Double.random(in: 0.85...1.15)
                 speed += (target - speed) * 0.25
                 travelled = min(total, travelled + speed * dt)
 

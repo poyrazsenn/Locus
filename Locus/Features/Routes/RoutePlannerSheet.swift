@@ -9,6 +9,11 @@ struct RoutePlannerSheet: View {
     /// appear while this sheet is up, so route errors used to vanish.
     @Binding var message: String?
     var routeLength: CLLocationDistance
+    /// Overrides the mode's base speed for the ETA (driving uses Apple's estimate).
+    var followSpeed: CLLocationSpeed?
+    var routeOptions: [RouteBuilder.RouteOption]
+    var selectedRouteID: UUID?
+    var onSelectRoute: (UUID) -> Void
     var drawnPointCount: Int
     var onPickStart: () -> Void
     var onPickEnd: () -> Void
@@ -89,11 +94,42 @@ struct RoutePlannerSheet: View {
                     Text("Tap a row's map button, then tap the map to place that point.")
                 }
 
+                if routeOptions.count > 1 {
+                    Section {
+                        ForEach(routeOptions) { option in
+                            Button {
+                                onSelectRoute(option.id)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(option.name.isEmpty ? "Route" : "via \(option.name)")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text("\(formatDistance(option.distance)) · \(formatDuration(option.expectedTravelTime))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if option.id == selectedRouteID {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(LocusTheme.accent)
+                                    }
+                                }
+                            }
+                            .disabled(session.isFollowingRoute)
+                        }
+                    } header: {
+                        Text("Apple Maps alternatives")
+                    } footer: {
+                        Text("Gray lines on the map are the other options. Pick the one that stays on main roads.")
+                    }
+                }
+
                 if routeLength > 0 {
                     Section("Route") {
                         LabeledContent("Distance", value: formatDistance(routeLength))
-                        LabeledContent("Time at \(session.travelMode.title.lowercased()) speed",
-                                       value: formatDuration(session.travelMode.estimatedDuration(for: routeLength)))
+                        LabeledContent("Follow time",
+                                       value: formatDuration(routeLength / (followSpeed ?? session.travelMode.baseSpeed)))
                         Button {
                             message = nil
                             onPlay()

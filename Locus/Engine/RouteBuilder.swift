@@ -30,8 +30,12 @@ enum RouteBuilder {
         let name: String
         let coordinates: [CLLocationCoordinate2D]
         let distance: CLLocationDistance
-        /// Apple's estimate for this route, in seconds.
+        /// Apple's / TomTom's estimate for this route, in seconds.
         let expectedTravelTime: TimeInterval
+        /// Extra time from live traffic (TomTom only).
+        var trafficDelay: TimeInterval = 0
+        /// Posted speed limits and live jams along the route (TomTom only).
+        var speedZones: [SpeedZone] = []
 
         /// Apple's average speed (m/s). Main roads/highways score higher than
         /// back streets, so this is also used as the follow speed when driving.

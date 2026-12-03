@@ -17,6 +17,8 @@ struct RoutePlannerSheet: View {
     var followSpeed: CLLocationSpeed?
     var routeOptions: [RouteBuilder.RouteOption]
     var selectedRouteID: UUID?
+    /// e.g. TomTom live traffic summary.
+    var routeNote: String?
 
     var onPickFrom: () -> Void
     var onResetFrom: () -> Void
@@ -43,10 +45,19 @@ struct RoutePlannerSheet: View {
                     } else {
                         endpointsCard
                         modePicker
+                        if session.travelMode == .drive {
+                            trafficToggle
+                        }
                         if let message {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline)
                                 .foregroundStyle(LocusTheme.statusWarn)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let routeNote {
+                            Label(routeNote, systemImage: "car.rear.road.lane")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if routeOptions.count > 1 {
@@ -149,6 +160,22 @@ struct RoutePlannerSheet: View {
         .pickerStyle(.segmented)
     }
 
+    private var trafficToggle: some View {
+        Toggle(isOn: $session.simulateTraffic) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Traffic").font(.subheadline.weight(.semibold))
+                Text(TomTomRouting.isConfigured
+                     ? "Live jams and speed limits from TomTom, plus random red lights. Bends are always taken slower."
+                     : "Random red lights and slow traffic. Add a TomTom key in Settings for live traffic. Bends are always taken slower.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .tint(LocusTheme.accent)
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
     // MARK: - Apple's options
 
     private var optionsList: some View {
@@ -220,6 +247,16 @@ struct RoutePlannerSheet: View {
                     .font(.headline.monospacedDigit())
             }
             ProgressView(value: session.routeProgress)
+            HStack(spacing: 6) {
+                Image(systemName: "speedometer")
+                Text("\(Int(session.routeSpeedKmh.rounded())) km/h")
+                    .monospacedDigit()
+                if session.isInTraffic {
+                    Text("· Traffic")
+                        .foregroundStyle(LocusTheme.statusWarn)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
             if routeLength > 0 {
                 Text("\(formatDistance(routeLength * (1 - session.routeProgress))) left")
                     .font(.subheadline)

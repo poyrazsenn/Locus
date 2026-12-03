@@ -88,6 +88,14 @@ final class SpoofSession: ObservableObject {
     @Published var isFollowingRoute = false
     /// 0...1 along the route currently being followed.
     @Published var routeProgress: Double = 0
+    /// Current speed while following a route (km/h).
+    @Published var routeSpeedKmh: Double = 0
+    /// True while the simulated traffic is slowing or stopping the car.
+    @Published var isInTraffic = false
+    /// Random red lights and congestion while driving a route.
+    @Published var simulateTraffic: Bool = true {
+        didSet { UserDefaults.standard.set(simulateTraffic, forKey: trafficKey) }
+    }
 
     @Published var favorites: [SavedPlace] = []
     @Published var recents: [SavedPlace] = []
@@ -105,12 +113,14 @@ final class SpoofSession: ObservableObject {
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
     private let speedsKey = "locus.speedsKmh"
+    private let trafficKey = "locus.simulateTraffic"
     static let speedRangeKmh: ClosedRange<Double> = 1...1000
 
     init() {
         favorites = SavedPlace.load(key: favoritesKey)
         recents = SavedPlace.load(key: recentsKey)
         customSpeedsKmh = (UserDefaults.standard.dictionary(forKey: speedsKey) as? [String: Double]) ?? [:]
+        simulateTraffic = UserDefaults.standard.object(forKey: trafficKey) as? Bool ?? true
     }
 
     // MARK: - Speed
@@ -228,9 +238,13 @@ final class SpoofSession: ObservableObject {
         routeTask?.cancel()
         routeTask = nil
         isFollowingRoute = false
+        routeSpeedKmh = 0
+        isInTraffic = false
     }
 
-    /// Moves the spoof along `coordinates` at the current travel mode's speed.
+    /// Moves the spoof along `coordinates` like a real trip: it speeds up from a
+    /// standstill, slows for bends, brakes before arriving and, when driving with
+    /// traffic on, stops at random lights and crawls through congestion.
     ///
     /// Position is driven by distance travelled over real elapsed time, so the
     /// speed stays correct no matter how densely the path is sampled or how long
@@ -241,6 +255,7 @@ final class SpoofSession: ObservableObject {
     func followRoute(
         _ coordinates: [CLLocationCoordinate2D],
         speed customSpeed: CLLocationSpeed? = nil,
+        zones: [SpeedZone] = [],
         pairing: PairingStore
     ) {
         guard pairing.hasPairingFile else {
@@ -256,24 +271,46 @@ final class SpoofSession: ObservableObject {
 
         stopRoute()
         stopJoystick()
-        // Speed priority: the user's own km/h for this mode, then Apple's average
-        // speed for the chosen road (driving), then the mode's default.
+        // Cruise priority: the user's own km/h for this mode, then Apple's
+        // average speed for the chosen road (driving), then the mode's default.
+        // Apple's average already includes bends and junctions, which are now
+        // simulated separately, so cruise a bit above it.
         let userSetSpeed = customSpeedsKmh[travelMode.rawValue] != nil
-        let baseSpeed = userSetSpeed
+        let fallbackCruise = userSetSpeed
             ? currentSpeed
-            : (customSpeed.map { min(max($0, 1), 40) } ?? currentSpeed)
+            : (customSpeed.map { min(max($0 * 1.2, 1), 40) } ?? currentSpeed)
+        // With real speed limits (TomTom) the limits set the pace; the user's
+        // own km/h, if any, still acts as a ceiling.
+        let hasLimits = zones.contains { $0.kind == .speedLimit }
+        let cruise = hasLimits && !userSetSpeed ? 40 : fallbackCruise
+        let dynamics = SpeedProfile.Dynamics.of(travelMode)
+        // Allow the random ±15% drift above cruise without the profile clipping it.
+        let profile = SpeedProfile(
+            path: path,
+            cumulative: cumulative,
+            topSpeed: fallbackCruise * 1.15,
+            zones: zones,
+            limitCeiling: userSetSpeed ? currentSpeed * 1.15 : 40,
+            dynamics: dynamics
+        )
+        let withTraffic = travelMode == .drive && simulateTraffic
+        let liveTraffic = !zones.isEmpty
 
         apply(path[0], pairing: pairing, markRecent: true)
         guard case .active = status else { return }
 
         isFollowingRoute = true
         routeProgress = 0
+        routeSpeedKmh = 0
+        isInTraffic = false
 
         routeTask = Task { @MainActor [weak self] in
             let tick: TimeInterval = 0.5
             var travelled: CLLocationDistance = 0
             var segment = 0
-            var speed = baseSpeed
+            var speed: CLLocationSpeed = 0 // start from standstill
+            var drift = 1.0
+            var traffic = TrafficSimulator(cruise: fallbackCruise, randomSlowdowns: !liveTraffic)
             var lastTick = Date()
 
             while travelled < total {
@@ -288,10 +325,25 @@ final class SpoofSession: ObservableObject {
                 // Tunnel down: hold position; the health timer reconnects.
                 if case .dropped = self.status { continue }
 
-                // Ease toward a new random target so speed drifts instead of jittering.
-                let target = baseSpeed * Double.random(in: 0.85...1.15)
-                speed += (target - speed) * 0.25
-                travelled = min(total, travelled + speed * dt)
+                // Ease toward a new random drift so pace wanders instead of jittering.
+                drift += (Double.random(in: 0.85...1.15) - drift) * 0.1
+                let bendLimit = profile.limit(at: travelled, segment: segment)
+                let trafficFactor = withTraffic
+                    ? traffic.factor(travelled: travelled, remaining: total - travelled, roadSpeed: bendLimit, dt: dt)
+                    : 1
+                let target = min(cruise * drift * trafficFactor, bendLimit)
+
+                // Accelerate / brake at realistic rates instead of jumping.
+                let previous = speed
+                if target > speed {
+                    speed = min(target, speed + dynamics.acceleration * dt)
+                } else {
+                    speed = max(target, speed - dynamics.braking * dt)
+                }
+                // Never exceed what the bend ahead allows (the profile already
+                // leaves room to brake, so this only trims rounding).
+                speed = min(speed, bendLimit)
+                travelled = min(total, travelled + (previous + speed) / 2 * dt)
 
                 while segment < path.count - 2, cumulative[segment + 1] < travelled {
                     segment += 1
@@ -304,12 +356,20 @@ final class SpoofSession: ObservableObject {
                     latitude: a.latitude + (b.latitude - a.latitude) * t,
                     longitude: a.longitude + (b.longitude - a.longitude) * t
                 )
-                self.apply(coord, pairing: pairing, markRecent: false)
+                // Standing still: keep the spoof where it is (the resend timer
+                // keeps it alive) instead of hammering the tunnel.
+                if speed > 0.05 || travelled >= total {
+                    self.apply(coord, pairing: pairing, markRecent: false)
+                }
                 self.routeProgress = travelled / total
+                self.routeSpeedKmh = speed * 3.6
+                self.isInTraffic = trafficFactor < 1
             }
 
             guard let self, !Task.isCancelled else { return }
             self.routeProgress = 1
+            self.routeSpeedKmh = 0
+            self.isInTraffic = false
             self.isFollowingRoute = false
             self.routeTask = nil
         }

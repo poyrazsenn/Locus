@@ -166,6 +166,7 @@ struct MapHomeView: View {
                 followSpeed: followSpeed,
                 routeOptions: routeOptions,
                 selectedRouteID: selectedRouteID,
+                routeNote: routeNote,
                 onPickFrom: { beginPicking(.start) },
                 onResetFrom: {
                     routeStart = nil
@@ -379,6 +380,9 @@ struct MapHomeView: View {
         HStack(spacing: 10) {
             Image(systemName: session.travelMode.icon)
             ProgressView(value: session.routeProgress)
+            Text("\(Int(session.routeSpeedKmh.rounded())) km/h")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(session.isInTraffic ? LocusTheme.statusWarn : .primary)
             Text("\(Int(session.routeProgress * 100))%")
                 .font(.caption.monospacedDigit())
             Button {
@@ -545,10 +549,25 @@ struct MapHomeView: View {
         isRouting = true
         routeBuildTask = Task { @MainActor in
             do {
-                let options = try await RouteBuilder.roadRoutes(from: start, to: end, mode: mode)
+                var options: [RouteBuilder.RouteOption] = []
+                var note: String?
+                // Driving with a TomTom key: live traffic + speed limits.
+                if mode == .drive, let key = TomTomRouting.apiKey,
+                   RouteBuilder.distance(start, end) > 5 {
+                    do {
+                        options = [try await TomTomRouting.route(from: start, to: end, key: key)]
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        note = "\(error.localizedDescription) Using Apple Maps without live traffic."
+                    }
+                }
+                if options.isEmpty {
+                    options = try await RouteBuilder.roadRoutes(from: start, to: end, mode: mode)
+                }
                 guard !Task.isCancelled else { return }
                 routeOptions = options
                 selectRoute(options[0].id)
+                routeMessage = note
             } catch is CancellationError {
                 // Superseded by a newer request.
             } catch RouteBuilder.RouteError.samePlace {
@@ -640,6 +659,17 @@ struct MapHomeView: View {
         frame(routeOptions.flatMap(\.coordinates))
     }
 
+    /// Live-traffic summary for a TomTom route, shown in the route card.
+    private var routeNote: String? {
+        guard !customRoute,
+              let option = routeOptions.first(where: { $0.id == selectedRouteID }),
+              !option.speedZones.isEmpty || option.trafficDelay > 0 else { return nil }
+        let jams = option.speedZones.filter { $0.kind == .traffic }.count
+        let delayMinutes = Int((option.trafficDelay / 60).rounded())
+        if jams == 0 && delayMinutes == 0 { return "Live traffic: roads are clear · following speed limits" }
+        return "Live traffic: \(jams) slow section\(jams == 1 ? "" : "s") · +\(delayMinutes) min"
+    }
+
     /// Driving follows Apple's average speed for the chosen road (faster on main
     /// roads); other modes keep their own pace.
     private var followSpeed: CLLocationSpeed? {
@@ -696,7 +726,10 @@ struct MapHomeView: View {
             routeEnd = pin
             routeEndName = pinPlaceName
         }
-        session.followRoute(path, speed: followSpeed, pairing: pairing)
+        let zones = customRoute
+            ? []
+            : (routeOptions.first(where: { $0.id == selectedRouteID })?.speedZones ?? [])
+        session.followRoute(path, speed: followSpeed, zones: zones, pairing: pairing)
         if session.isFollowingRoute {
             showRouteSheet = false
         } else if let error = session.lastError {

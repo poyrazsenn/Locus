@@ -17,6 +17,8 @@ struct RoutePlannerSheet: View {
     var followSpeed: CLLocationSpeed?
     var routeOptions: [RouteBuilder.RouteOption]
     var selectedRouteID: UUID?
+    /// e.g. TomTom live traffic summary.
+    var routeNote: String?
 
     var onPickFrom: () -> Void
     var onResetFrom: () -> Void
@@ -50,6 +52,12 @@ struct RoutePlannerSheet: View {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline)
                                 .foregroundStyle(LocusTheme.statusWarn)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let routeNote {
+                            Label(routeNote, systemImage: "car.rear.road.lane")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if routeOptions.count > 1 {
@@ -156,7 +164,9 @@ struct RoutePlannerSheet: View {
         Toggle(isOn: $session.simulateTraffic) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Traffic").font(.subheadline.weight(.semibold))
-                Text("Random red lights and slow traffic. Bends are always taken slower.")
+                Text(TomTomRouting.isConfigured
+                     ? "Live jams and speed limits from TomTom, plus random red lights. Bends are always taken slower."
+                     : "Random red lights and slow traffic. Add a TomTom key in Settings for live traffic. Bends are always taken slower.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

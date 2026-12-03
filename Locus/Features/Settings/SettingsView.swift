@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var showPairOnDevice = false
     @State private var showNameEasterEgg = false
     @State private var tunnelIP = TunnelConfig.targetIP
+    @State private var tomTomKey = TomTomRouting.apiKey ?? ""
     @State private var localDevVPNInstalled = LocalDevVPN.isInstalled
     @Environment(\.scenePhase) private var scenePhase
 
@@ -96,8 +97,26 @@ struct SettingsView: View {
                     Text("Connect LocalDevVPN before teleporting. Default tunnel IP is 10.7.0.1. Start a spoof on Wi‑Fi first; it can keep working on cellular afterward.")
                 }
 
+                Section {
+                    SecureField("TomTom API key", text: $tomTomKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { TomTomRouting.apiKey = tomTomKey }
+                        .onChange(of: tomTomKey) { _, value in TomTomRouting.apiKey = value }
+                    if !tomTomKey.isEmpty {
+                        Button("Remove key", role: .destructive) {
+                            tomTomKey = ""
+                            TomTomRouting.apiKey = nil
+                        }
+                    }
+                } header: {
+                    Text("Live traffic")
+                } footer: {
+                    Text("Optional. With a free TomTom key (developer.tomtom.com), driving routes use live traffic jams and speed limits. Only the route's start and end are sent to TomTom.")
+                }
+
                 Section("Privacy") {
-                    Text("Fully on-device. Favorites and recents stay in UserDefaults. No analytics, no accounts, nothing uploaded.")
+                    Text("Fully on-device. Favorites and recents stay in UserDefaults. No analytics, no accounts. Only with a TomTom key are route start/end points sent to TomTom.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

@@ -255,6 +255,7 @@ final class SpoofSession: ObservableObject {
     func followRoute(
         _ coordinates: [CLLocationCoordinate2D],
         speed customSpeed: CLLocationSpeed? = nil,
+        zones: [SpeedZone] = [],
         pairing: PairingStore
     ) {
         guard pairing.hasPairingFile else {
@@ -275,13 +276,25 @@ final class SpoofSession: ObservableObject {
         // Apple's average already includes bends and junctions, which are now
         // simulated separately, so cruise a bit above it.
         let userSetSpeed = customSpeedsKmh[travelMode.rawValue] != nil
-        let cruise = userSetSpeed
+        let fallbackCruise = userSetSpeed
             ? currentSpeed
             : (customSpeed.map { min(max($0 * 1.2, 1), 40) } ?? currentSpeed)
+        // With real speed limits (TomTom) the limits set the pace; the user's
+        // own km/h, if any, still acts as a ceiling.
+        let hasLimits = zones.contains { $0.kind == .speedLimit }
+        let cruise = hasLimits && !userSetSpeed ? 40 : fallbackCruise
         let dynamics = SpeedProfile.Dynamics.of(travelMode)
         // Allow the random ±15% drift above cruise without the profile clipping it.
-        let profile = SpeedProfile(path: path, cumulative: cumulative, topSpeed: cruise * 1.15, dynamics: dynamics)
+        let profile = SpeedProfile(
+            path: path,
+            cumulative: cumulative,
+            topSpeed: fallbackCruise * 1.15,
+            zones: zones,
+            limitCeiling: userSetSpeed ? currentSpeed * 1.15 : 40,
+            dynamics: dynamics
+        )
         let withTraffic = travelMode == .drive && simulateTraffic
+        let liveTraffic = !zones.isEmpty
 
         apply(path[0], pairing: pairing, markRecent: true)
         guard case .active = status else { return }
@@ -297,7 +310,7 @@ final class SpoofSession: ObservableObject {
             var segment = 0
             var speed: CLLocationSpeed = 0 // start from standstill
             var drift = 1.0
-            var traffic = TrafficSimulator(cruise: cruise)
+            var traffic = TrafficSimulator(cruise: fallbackCruise, randomSlowdowns: !liveTraffic)
             var lastTick = Date()
 
             while travelled < total {
@@ -314,10 +327,10 @@ final class SpoofSession: ObservableObject {
 
                 // Ease toward a new random drift so pace wanders instead of jittering.
                 drift += (Double.random(in: 0.85...1.15) - drift) * 0.1
-                let trafficFactor = withTraffic
-                    ? traffic.factor(travelled: travelled, remaining: total - travelled, dt: dt)
-                    : 1
                 let bendLimit = profile.limit(at: travelled, segment: segment)
+                let trafficFactor = withTraffic
+                    ? traffic.factor(travelled: travelled, remaining: total - travelled, roadSpeed: bendLimit, dt: dt)
+                    : 1
                 let target = min(cruise * drift * trafficFactor, bendLimit)
 
                 // Accelerate / brake at realistic rates instead of jumping.

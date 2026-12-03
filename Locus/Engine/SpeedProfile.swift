@@ -43,10 +43,16 @@ struct SpeedProfile {
     /// Long enough to ignore polyline noise, short enough to see an intersection.
     private static let bendWindow: CLLocationDistance = 25
 
+    /// - Parameters:
+    ///   - topSpeed: Top speed where no speed limit is known.
+    ///   - zones: Posted limits and live traffic jams (TomTom), in metres along `path`.
+    ///   - limitCeiling: Never go faster than this, even where the posted limit is higher.
     init(
         path: [CLLocationCoordinate2D],
         cumulative: [CLLocationDistance],
         topSpeed: CLLocationSpeed,
+        zones: [SpeedZone] = [],
+        limitCeiling: CLLocationSpeed = .infinity,
         dynamics: Dynamics
     ) {
         self.cumulative = cumulative
@@ -55,6 +61,26 @@ struct SpeedProfile {
         guard n >= 2, let total = cumulative.last else {
             self.limits = limits
             return
+        }
+
+        // Posted limits replace the generic top speed (drivers sit a touch
+        // over); jams cap whatever is there. A zone also caps the vertex where
+        // its segment starts, so a short zone between two vertices isn't missed.
+        for zone in zones.filter({ $0.kind == .speedLimit }) + zones.filter({ $0.kind == .traffic }) {
+            var first = Self.vertex(atOrBefore: zone.start, cumulative: cumulative)
+            if cumulative[first] < zone.start, first + 1 < n, cumulative[first + 1] <= zone.end {
+                first += 1
+            }
+            var i = first
+            while i < n, cumulative[i] <= zone.end || i == first {
+                switch zone.kind {
+                case .speedLimit:
+                    limits[i] = min(zone.maxSpeed * 1.05, limitCeiling)
+                case .traffic:
+                    limits[i] = min(limits[i], zone.maxSpeed)
+                }
+                i += 1
+            }
         }
 
         // Curvature limit at every inner vertex.
@@ -98,17 +124,21 @@ struct SpeedProfile {
 
     // MARK: - Geometry
 
-    static func point(
-        at distance: CLLocationDistance,
-        path: [CLLocationCoordinate2D],
-        cumulative: [CLLocationDistance]
-    ) -> CLLocationCoordinate2D {
-        // Last vertex whose cumulative distance is <= distance.
+    static func vertex(atOrBefore distance: CLLocationDistance, cumulative: [CLLocationDistance]) -> Int {
         var lo = 0, hi = cumulative.count - 1
         while lo < hi {
             let mid = (lo + hi + 1) / 2
             if cumulative[mid] <= distance { lo = mid } else { hi = mid - 1 }
         }
+        return lo
+    }
+
+    static func point(
+        at distance: CLLocationDistance,
+        path: [CLLocationCoordinate2D],
+        cumulative: [CLLocationDistance]
+    ) -> CLLocationCoordinate2D {
+        let lo = vertex(atOrBefore: distance, cumulative: cumulative)
         guard lo + 1 < path.count else { return path[path.count - 1] }
         let a = path[lo], b = path[lo + 1]
         let length = cumulative[lo + 1] - cumulative[lo]
@@ -137,8 +167,9 @@ struct SpeedProfile {
 }
 
 /// Random traffic for driving: red lights / queues where the car stops, and
-/// congestion where it crawls for a while. Runs on simulated time so a dropped
-/// tunnel doesn't eat a traffic jam.
+/// congestion where it crawls for a while. With live TomTom traffic, real jams
+/// come from the route and only the red lights are random. Runs on simulated
+/// time so a dropped tunnel doesn't eat a traffic jam.
 struct TrafficSimulator {
     enum Event: Equatable {
         case none
@@ -151,21 +182,30 @@ struct TrafficSimulator {
     private(set) var event: Event = .none
     private var clock: TimeInterval = 0
     private var nextEventAt: CLLocationDistance
-    private let cruise: CLLocationSpeed
+    private var isHighway: Bool
+    private let randomSlowdowns: Bool
 
-    /// Above this cruise speed (~80 km/h) the road is treated as a highway:
-    /// no red lights, rarer and longer slowdowns.
-    private var isHighway: Bool { cruise > 22 }
-
-    init(cruise: CLLocationSpeed) {
-        self.cruise = cruise
+    /// - Parameters:
+    ///   - cruise: Typical speed at the start; above ~80 km/h counts as highway
+    ///     (no red lights, rarer and longer slowdowns).
+    ///   - randomSlowdowns: false when real jams come from live traffic data.
+    init(cruise: CLLocationSpeed, randomSlowdowns: Bool = true) {
+        isHighway = cruise > 22
+        self.randomSlowdowns = randomSlowdowns
         nextEventAt = 0
         nextEventAt = nextGap()
     }
 
-    /// Multiplier for cruise speed (0 = stopped) at `travelled` metres after `dt` seconds.
-    mutating func factor(travelled: CLLocationDistance, remaining: CLLocationDistance, dt: TimeInterval) -> Double {
+    /// Multiplier for cruise speed (0 = stopped) at `travelled` metres after `dt`
+    /// seconds. `roadSpeed` is the top speed allowed here (limit / bend).
+    mutating func factor(
+        travelled: CLLocationDistance,
+        remaining: CLLocationDistance,
+        roadSpeed: CLLocationSpeed,
+        dt: TimeInterval
+    ) -> Double {
         clock += dt
+        if event == .none { isHighway = roadSpeed > 22 }
         switch event {
         case .stopped(let until) where clock < until:
             return 0
@@ -180,6 +220,14 @@ struct TrafficSimulator {
 
         // Don't start a jam right before arriving.
         guard travelled >= nextEventAt, remaining > 150 else { return 1 }
+        if !randomSlowdowns {
+            guard !isHighway else {
+                nextEventAt = travelled + nextGap()
+                return 1
+            }
+            event = .stopped(until: clock + Double.random(in: 8...45))
+            return 0
+        }
         if !isHighway, Double.random(in: 0..<1) < 0.55 {
             event = .stopped(until: clock + Double.random(in: 8...45))
             return 0

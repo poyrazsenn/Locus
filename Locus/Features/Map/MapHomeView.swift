@@ -379,6 +379,9 @@ struct MapHomeView: View {
         HStack(spacing: 10) {
             Image(systemName: session.travelMode.icon)
             ProgressView(value: session.routeProgress)
+            Text("\(Int(session.routeSpeedKmh.rounded())) km/h")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(session.isInTraffic ? LocusTheme.statusWarn : .primary)
             Text("\(Int(session.routeProgress * 100))%")
                 .font(.caption.monospacedDigit())
             Button {

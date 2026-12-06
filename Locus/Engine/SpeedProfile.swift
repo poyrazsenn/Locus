@@ -184,6 +184,8 @@ struct TrafficSimulator {
     private var nextEventAt: CLLocationDistance
     private var isHighway: Bool
     private let randomSlowdowns: Bool
+    /// Random "red light" stops; turned off once real lights (OSM) are known.
+    var randomStops = true
 
     /// - Parameters:
     ///   - cruise: Typical speed at the start; above ~80 km/h counts as highway
@@ -220,15 +222,12 @@ struct TrafficSimulator {
 
         // Don't start a jam right before arriving.
         guard travelled >= nextEventAt, remaining > 150 else { return 1 }
-        if !randomSlowdowns {
-            guard !isHighway else {
-                nextEventAt = travelled + nextGap()
-                return 1
-            }
-            event = .stopped(until: clock + Double.random(in: 8...45))
-            return 0
+        let canStop = !isHighway && randomStops
+        guard canStop || randomSlowdowns else {
+            nextEventAt = travelled + nextGap()
+            return 1
         }
-        if !isHighway, Double.random(in: 0..<1) < 0.55 {
+        if canStop, !randomSlowdowns || Double.random(in: 0..<1) < 0.55 {
             event = .stopped(until: clock + Double.random(in: 8...45))
             return 0
         }

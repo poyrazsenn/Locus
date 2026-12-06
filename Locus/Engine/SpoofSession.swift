@@ -92,6 +92,25 @@ final class SpoofSession: ObservableObject {
     @Published var routeSpeedKmh: Double = 0
     /// True while the simulated traffic is slowing or stopping the car.
     @Published var isInTraffic = false
+    /// What the follower is doing right now (driving, red light, waiting, …).
+    @Published private(set) var routePhase: RouteActivityAttributes.ContentState.Phase = .driving
+    /// Paused by the user: brakes to a stop and holds until resumed.
+    @Published private(set) var isRoutePaused = false
+    /// Top speed for the running route (km/h); adjustable while driving.
+    @Published private(set) var routeMaxKmh: Double = 0
+    /// Metres left on the running route.
+    @Published private(set) var routeRemaining: CLLocationDistance = 0
+    /// Number of real (OpenStreetMap) traffic lights on the running route; nil
+    /// while loading or when they couldn't be loaded.
+    @Published private(set) var routeLightCount: Int?
+    /// Adds a few metres of wandering to the position the phone sees, like real GPS.
+    @Published var gpsDrift: Bool = true {
+        didSet {
+            UserDefaults.standard.set(gpsDrift, forKey: driftKey)
+            drift.reset()
+        }
+    }
+    @Published private(set) var savedRoutes: [SavedRoute] = []
     /// Random red lights and congestion while driving a route.
     @Published var simulateTraffic: Bool = true {
         didSet { UserDefaults.standard.set(simulateTraffic, forKey: trafficKey) }
@@ -109,11 +128,20 @@ final class SpoofSession: ObservableObject {
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
+    private let liveActivity = RouteActivityController()
+    private var drift = GPSDrift()
+    /// Real traffic lights that finished loading for route `lightsRouteID`.
+    private var pendingLights: [CLLocationDistance]?
+    private var lightsRouteID = UUID()
+    private var lightsTask: Task<Void, Never>?
+    /// Set by the +/- buttons while a route runs (m/s).
+    private var routeMaxOverride: CLLocationSpeed?
 
     private let favoritesKey = "locus.favorites"
     private let recentsKey = "locus.recents"
     private let speedsKey = "locus.speedsKmh"
     private let trafficKey = "locus.simulateTraffic"
+    private let driftKey = "locus.gpsDrift"
     static let speedRangeKmh: ClosedRange<Double> = 1...1000
 
     init() {
@@ -121,6 +149,8 @@ final class SpoofSession: ObservableObject {
         recents = SavedPlace.load(key: recentsKey)
         customSpeedsKmh = (UserDefaults.standard.dictionary(forKey: speedsKey) as? [String: Double]) ?? [:]
         simulateTraffic = UserDefaults.standard.object(forKey: trafficKey) as? Bool ?? true
+        gpsDrift = UserDefaults.standard.object(forKey: driftKey) as? Bool ?? true
+        savedRoutes = SavedRoute.loadAll()
     }
 
     // MARK: - Speed
@@ -237,14 +267,53 @@ final class SpoofSession: ObservableObject {
     func stopRoute() {
         routeTask?.cancel()
         routeTask = nil
+        lightsTask?.cancel()
+        lightsTask = nil
+        pendingLights = nil
         isFollowingRoute = false
+        isRoutePaused = false
+        routeMaxOverride = nil
         routeSpeedKmh = 0
         isInTraffic = false
+        routePhase = .driving
+        liveActivity.end()
+    }
+
+    func pauseRoute() {
+        guard isFollowingRoute else { return }
+        isRoutePaused = true
+    }
+
+    func resumeRoute() {
+        isRoutePaused = false
+    }
+
+    /// Raises / lowers the running route's top speed by `deltaKmh`.
+    func adjustRouteMaxSpeed(by deltaKmh: Double) {
+        guard isFollowingRoute else { return }
+        let current = routeMaxKmh > 0 ? routeMaxKmh : routeSpeedKmh
+        let next = min(max(current + deltaKmh, 5), Self.speedRangeKmh.upperBound)
+        routeMaxKmh = next
+        routeMaxOverride = next / 3.6
+    }
+
+    // MARK: - Saved routes
+
+    func saveRoute(_ route: SavedRoute) {
+        savedRoutes.removeAll { $0.name == route.name }
+        savedRoutes.insert(route, at: 0)
+        SavedRoute.saveAll(savedRoutes)
+    }
+
+    func deleteRoute(_ route: SavedRoute) {
+        savedRoutes.removeAll { $0.id == route.id }
+        SavedRoute.saveAll(savedRoutes)
     }
 
     /// Moves the spoof along `coordinates` like a real trip: it speeds up from a
-    /// standstill, slows for bends, brakes before arriving and, when driving with
-    /// traffic on, stops at random lights and crawls through congestion.
+    /// standstill, slows for bends, brakes before arriving, waits at the user's
+    /// stops and — with traffic on — stops at real traffic lights (OpenStreetMap)
+    /// when they're red and crawls through jams (TomTom live, or random).
     ///
     /// Position is driven by distance travelled over real elapsed time, so the
     /// speed stays correct no matter how densely the path is sampled or how long
@@ -256,6 +325,8 @@ final class SpoofSession: ObservableObject {
         _ coordinates: [CLLocationCoordinate2D],
         speed customSpeed: CLLocationSpeed? = nil,
         zones: [SpeedZone] = [],
+        stops: [RouteHalt] = [],
+        title: String? = nil,
         pairing: PairingStore
     ) {
         guard pairing.hasPairingFile else {
@@ -282,38 +353,68 @@ final class SpoofSession: ObservableObject {
         // With real speed limits (TomTom) the limits set the pace; the user's
         // own km/h, if any, still acts as a ceiling.
         let hasLimits = zones.contains { $0.kind == .speedLimit }
-        let cruise = hasLimits && !userSetSpeed ? 40 : fallbackCruise
+        let initialCruise = hasLimits && !userSetSpeed ? 40 : fallbackCruise
         let dynamics = SpeedProfile.Dynamics.of(travelMode)
-        // Allow the random ±15% drift above cruise without the profile clipping it.
+        // Roads without a known limit: cruise speed (+ drift) when limits are
+        // known elsewhere; otherwise no cap here, so +/- can raise the pace.
         let profile = SpeedProfile(
             path: path,
             cumulative: cumulative,
-            topSpeed: fallbackCruise * 1.15,
+            topSpeed: hasLimits ? fallbackCruise * 1.15 : 333,
             zones: zones,
-            limitCeiling: userSetSpeed ? currentSpeed * 1.15 : 40,
+            limitCeiling: 333,
             dynamics: dynamics
         )
-        let withTraffic = travelMode == .drive && simulateTraffic
+        let mode = travelMode
+        let trafficOn = simulateTraffic
+        let withTraffic = mode == .drive && trafficOn
         let liveTraffic = !zones.isEmpty
 
+        drift.reset()
         apply(path[0], pairing: pairing, markRecent: true)
         guard case .active = status else { return }
 
         isFollowingRoute = true
+        isRoutePaused = false
         routeProgress = 0
         routeSpeedKmh = 0
+        routeMaxKmh = (initialCruise * 3.6).rounded()
+        routeMaxOverride = nil
+        routeRemaining = total
+        routeLightCount = nil
         isInTraffic = false
+        routePhase = .driving
+        liveActivity.start(
+            destination: title ?? "Destination",
+            modeIcon: mode.icon,
+            state: .init(speedKmh: 0, progress: 0, remainingMeters: total, phase: .driving)
+        )
+
+        // Real traffic lights load in the background; the route starts now.
+        let routeID = UUID()
+        lightsRouteID = routeID
+        pendingLights = nil
+        if trafficOn {
+            lightsTask = Task { @MainActor [weak self] in
+                let lights = try? await TrafficLightService.lights(along: path, cumulative: cumulative)
+                guard let self, !Task.isCancelled, self.lightsRouteID == routeID else { return }
+                self.pendingLights = lights ?? []
+                self.routeLightCount = lights?.count
+            }
+        }
 
         routeTask = Task { @MainActor [weak self] in
             let tick: TimeInterval = 0.5
             var travelled: CLLocationDistance = 0
             var segment = 0
             var speed: CLLocationSpeed = 0 // start from standstill
-            var drift = 1.0
+            var pace = 1.0
+            var clock: TimeInterval = 0
             var traffic = TrafficSimulator(cruise: fallbackCruise, randomSlowdowns: !liveTraffic)
+            var halts = HaltTracker(halts: stops)
             var lastTick = Date()
 
-            while travelled < total {
+            while travelled < total || speed > 0.05 {
                 try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
 
@@ -324,14 +425,37 @@ final class SpoofSession: ObservableObject {
 
                 // Tunnel down: hold position; the health timer reconnects.
                 if case .dropped = self.status { continue }
+                clock += dt
 
-                // Ease toward a new random drift so pace wanders instead of jittering.
-                drift += (Double.random(in: 0.85...1.15) - drift) * 0.1
+                // Real lights arrived: stop only at those from now on.
+                if let lights = self.pendingLights {
+                    self.pendingLights = nil
+                    if !lights.isEmpty {
+                        halts.merge(lights.map(RouteHalt.light(at:)), travelled: travelled)
+                        traffic.randomStops = false
+                    }
+                }
+
+                // Ease toward a new random pace so speed wanders instead of jittering.
+                pace += (Double.random(in: 0.85...1.15) - pace) * 0.1
+                let cruise = self.routeMaxOverride ?? initialCruise
                 let bendLimit = profile.limit(at: travelled, segment: segment)
                 let trafficFactor = withTraffic
-                    ? traffic.factor(travelled: travelled, remaining: total - travelled, roadSpeed: bendLimit, dt: dt)
+                    ? traffic.factor(
+                        travelled: travelled,
+                        remaining: total - travelled,
+                        roadSpeed: min(bendLimit, cruise),
+                        dt: dt
+                    )
                     : 1
-                let target = min(cruise * drift * trafficFactor, bendLimit)
+                let haltLimit = halts.limit(
+                    travelled: travelled,
+                    speed: speed,
+                    clock: clock,
+                    braking: dynamics.braking
+                )
+                let paused = self.isRoutePaused
+                let target = paused ? 0 : min(cruise * pace * trafficFactor, bendLimit, haltLimit)
 
                 // Accelerate / brake at realistic rates instead of jumping.
                 let previous = speed
@@ -340,9 +464,10 @@ final class SpoofSession: ObservableObject {
                 } else {
                     speed = max(target, speed - dynamics.braking * dt)
                 }
-                // Never exceed what the bend ahead allows (the profile already
-                // leaves room to brake, so this only trims rounding).
-                speed = min(speed, bendLimit)
+                // Never exceed what the bend / stop ahead allows (both already
+                // leave room to brake, so this only trims rounding).
+                speed = min(speed, bendLimit, haltLimit)
+                if travelled >= total { speed = 0 }
                 travelled = min(total, travelled + (previous + speed) / 2 * dt)
 
                 while segment < path.count - 2, cumulative[segment + 1] < travelled {
@@ -361,15 +486,43 @@ final class SpoofSession: ObservableObject {
                 if speed > 0.05 || travelled >= total {
                     self.apply(coord, pairing: pairing, markRecent: false)
                 }
+
+                let phase: RouteActivityAttributes.ContentState.Phase
+                if paused {
+                    phase = .paused
+                } else if halts.phase == .waiting {
+                    phase = .waiting
+                } else if halts.phase == .redLight {
+                    phase = .redLight
+                } else if trafficFactor < 1 {
+                    phase = .traffic
+                } else {
+                    phase = .driving
+                }
                 self.routeProgress = travelled / total
                 self.routeSpeedKmh = speed * 3.6
+                self.routeRemaining = total - travelled
                 self.isInTraffic = trafficFactor < 1
+                self.routePhase = phase
+                self.liveActivity.update(.init(
+                    speedKmh: speed * 3.6,
+                    progress: travelled / total,
+                    remainingMeters: total - travelled,
+                    phase: phase
+                ))
+                if travelled >= total { break }
             }
 
             guard let self, !Task.isCancelled else { return }
+            self.liveActivity.end(final: .init(speedKmh: 0, progress: 1, remainingMeters: 0, phase: .driving))
+            self.lightsTask?.cancel()
+            self.lightsTask = nil
             self.routeProgress = 1
+            self.routeRemaining = 0
             self.routeSpeedKmh = 0
             self.isInTraffic = false
+            self.isRoutePaused = false
+            self.routePhase = .driving
             self.isFollowingRoute = false
             self.routeTask = nil
         }
@@ -391,6 +544,7 @@ final class SpoofSession: ObservableObject {
         favorites.removeAll { $0.id == place.id }
         favorites.insert(place, at: 0)
         SavedPlace.save(favorites, key: favoritesKey)
+        LocusShortcuts.updateAppShortcutParameters()
     }
 
     func renameFavorite(_ place: SavedPlace, to name: String) {
@@ -399,11 +553,13 @@ final class SpoofSession: ObservableObject {
               let index = favorites.firstIndex(where: { $0.id == place.id }) else { return }
         favorites[index].name = trimmed
         SavedPlace.save(favorites, key: favoritesKey)
+        LocusShortcuts.updateAppShortcutParameters()
     }
 
     func removeFavorite(_ place: SavedPlace) {
         favorites.removeAll { $0.id == place.id }
         SavedPlace.save(favorites, key: favoritesKey)
+        LocusShortcuts.updateAppShortcutParameters()
     }
 
     func removeRecent(_ place: SavedPlace) {
@@ -450,9 +606,10 @@ final class SpoofSession: ObservableObject {
             status = .connecting
         }
         isBusy = true
+        let sent = gpsDrift ? drift.apply(to: coordinate) : coordinate
         let result = LocationEngine.set(
-            latitude: coordinate.latitude,
-            longitude: coordinate.longitude,
+            latitude: sent.latitude,
+            longitude: sent.longitude,
             pairingPath: pairing.pairingPath,
             deviceIP: TunnelConfig.targetIP
         )
@@ -499,9 +656,11 @@ final class SpoofSession: ObservableObject {
         resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let sim = self.simulated else { return }
+                // Standing still, real GPS still wanders a little.
+                let sent = self.gpsDrift ? self.drift.apply(to: sim) : sim
                 _ = LocationEngine.set(
-                    latitude: sim.latitude,
-                    longitude: sim.longitude,
+                    latitude: sent.latitude,
+                    longitude: sent.longitude,
                     pairingPath: pairing.pairingPath,
                     deviceIP: TunnelConfig.targetIP
                 )
@@ -573,7 +732,7 @@ final class SpoofSession: ObservableObject {
     private func postDropNotification(_ message: String) {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         let content = UNMutableNotificationContent()
-        content.title = "Locus spoof dropped"
+        content.title = "Locus+ spoof dropped"
         content.body = message
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)

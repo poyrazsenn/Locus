@@ -109,14 +109,16 @@ struct SettingsView: View {
                             TomTomRouting.apiKey = nil
                         }
                     }
+                    Toggle("Realistic GPS drift", isOn: $session.gpsDrift)
+                        .tint(LocusTheme.accent)
                 } header: {
-                    Text("Live traffic")
+                    Text("Traffic & realism")
                 } footer: {
-                    Text("Optional. With a free TomTom key (developer.tomtom.com), driving routes use live traffic jams and speed limits. Only the route's start and end are sent to TomTom.")
+                    Text("Optional. With a free TomTom key (developer.tomtom.com), driving routes use live traffic jams and speed limits; only the route's points are sent to TomTom. Traffic lights come from OpenStreetMap without a key. GPS drift makes the position wander a few metres, like a real phone.")
                 }
 
                 Section("Privacy") {
-                    Text("Fully on-device. Favorites and recents stay in UserDefaults. No analytics, no accounts. Only with a TomTom key are route start/end points sent to TomTom.")
+                    Text("Fully on-device. Favorites and recents stay in UserDefaults. No analytics, no accounts. Route points are sent to OpenStreetMap (traffic lights) and, with a key, TomTom.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -124,7 +126,7 @@ struct SettingsView: View {
                 Section("About") {
                     LabeledContent("Version", value: appVersion)
                     LabeledContent("Engine", value: "idevice DVT location simulation")
-                    Text("Locus is free and open source (MIT). Location injection uses the MIT-licensed idevice FFI.")
+                    Text("Locus+ is free and open source (MIT), based on Locus. Location injection uses the MIT-licensed idevice FFI.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

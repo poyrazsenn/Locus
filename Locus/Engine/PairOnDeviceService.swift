@@ -108,7 +108,7 @@ final class PairOnDeviceService: ObservableObject {
     fileprivate func handleConnected() {
         phase = .deviceConnected
         Self.postPlainNotification(
-            title: "Locus connected",
+            title: "Locus+ connected",
             body: "Generating pairing code…"
         )
     }
@@ -125,7 +125,7 @@ final class PairOnDeviceService: ObservableObject {
         phase = .succeeded
         teardown()
         Self.postPlainNotification(
-            title: "Locus paired",
+            title: "Locus+ paired",
             body: "RPPairing is ready. Connect LocalDevVPN, then teleport."
         )
     }
@@ -166,7 +166,7 @@ final class PairOnDeviceService: ObservableObject {
 
     private static func postPINNotification(_ pin: String) {
         let content = UNMutableNotificationContent()
-        content.title = "Locus pairing code"
+        content.title = "Locus+ pairing code"
         content.body = pin
         content.sound = .default
         if #available(iOS 15.0, *) {

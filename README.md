@@ -1,4 +1,6 @@
-# Locus
+# Locus+
+
+A fork of [Locus](https://github.com/ChrisMack32/Locus) with realistic routes.
 
 Free and open-source iPhone location teleport. Tap the map, search a place, or drive a route — Locus injects coordinates through Apple’s **developer location service** into `locationd`, so Maps and other apps see the spoofed GPS (not just a Wi‑Fi lookup that outdoor GPS will overwrite).
 
@@ -18,7 +20,12 @@ Free and open-source iPhone location teleport. Tap the map, search a place, or d
 - Background keep-alive + live status bar + drop alerts
 - Favorites & recents
 - First-run setup walkthrough
-- Fully on-device — no analytics, nothing uploaded
+- **Realistic routes (Locus+):** slows for bends, accelerates and brakes, stops at real traffic lights (OpenStreetMap), optional live jams + speed limits (TomTom key)
+- **Stops** with wait times, **leave later** with predicted traffic, **saved routes**
+- **Pause / resume** and change speed while following; realistic GPS drift
+- **Live Activity** on the lock screen / Dynamic Island while following (not in LiveContainer)
+- **Siri & Shortcuts:** teleport to a favorite, teleport to coordinates, stop spoofing
+- No analytics; route points go to OpenStreetMap (and TomTom, if you add a key) only when routing
 
 ## Install
 

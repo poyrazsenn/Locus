@@ -19,10 +19,16 @@ struct RoutePlannerSheet: View {
     var selectedRouteID: UUID?
     /// e.g. TomTom live traffic summary.
     var routeNote: String?
+    /// Stops between From and To (editable: wait time, remove).
+    @Binding var stops: [RouteStop]
+    /// Leave later (TomTom predicted traffic); nil = now.
+    @Binding var departAt: Date?
+    var canPlanDeparture: Bool
 
     var onPickFrom: () -> Void
     var onResetFrom: () -> Void
     var onPickTo: () -> Void
+    var onAddStop: () -> Void
     var onSwap: () -> Void
     var onSelectRoute: (UUID) -> Void
     var onStart: () -> Void
@@ -30,11 +36,19 @@ struct RoutePlannerSheet: View {
     var onImportGPX: () -> Void
     var onExportGPX: () -> Void
     var onClear: () -> Void
+    var onSaveRoute: (String) -> Void
+    var onLoadRoute: (SavedRoute) -> Void
 
     @EnvironmentObject private var session: SpoofSession
     @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
     @State private var showMore = false
+    @State private var showSaved = false
+    @State private var showSaveAlert = false
+    @State private var saveName = ""
+
+    static let maxStops = 8
+    private static let waitChoices: [TimeInterval] = [0, 30, 60, 120, 300, 600, 1800]
 
     var body: some View {
         NavigationStack {
@@ -45,8 +59,9 @@ struct RoutePlannerSheet: View {
                     } else {
                         endpointsCard
                         modePicker
-                        if session.travelMode == .drive {
-                            trafficToggle
+                        trafficToggle
+                        if canPlanDeparture && !isCustomRoute {
+                            departureCard
                         }
                         if let message {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
@@ -64,6 +79,9 @@ struct RoutePlannerSheet: View {
                             optionsList
                         }
                         startButton
+                        if !session.savedRoutes.isEmpty {
+                            savedSection
+                        }
                     }
                     moreSection
                 }
@@ -75,6 +93,18 @@ struct RoutePlannerSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Close") { dismiss() }
                 }
+            }
+            .alert("Save route", isPresented: $showSaveAlert) {
+                TextField("Name", text: $saveName)
+                Button("Save") {
+                    onSaveRoute(saveName)
+                    saveName = ""
+                }
+                Button("Cancel", role: .cancel) { saveName = "" }
+            } message: {
+                Text(isCustomRoute
+                     ? "The exact path is kept."
+                     : "From, stops and To are kept; traffic is checked again each time you load it.")
             }
         }
     }
@@ -98,6 +128,10 @@ struct RoutePlannerSheet: View {
                         .accessibilityLabel("Start from current location")
                     )
                 )
+                ForEach(Array(stops.enumerated()), id: \.element.id) { index, stop in
+                    Divider().padding(.leading, 28)
+                    stopRow(index: index, stop: stop)
+                }
                 Divider().padding(.leading, 28)
                 endpointRow(
                     dot: .red,
@@ -120,6 +154,105 @@ struct RoutePlannerSheet: View {
         }
         .padding(12)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(alignment: .bottomTrailing) {
+            if !isCustomRoute && stops.count < Self.maxStops {
+                Button(action: onAddStop) {
+                    Label("Add stop", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(LocusTheme.accent)
+                .background(.thinMaterial, in: Capsule())
+                .offset(x: -8, y: 14)
+            }
+        }
+        .padding(.bottom, isCustomRoute ? 0 : 12)
+    }
+
+    private func stopRow(index: Int, stop: RouteStop) -> some View {
+        HStack(spacing: 12) {
+            Text("\(index + 1)")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 14, height: 14)
+                .background(Circle().fill(.orange))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Stop \(index + 1)").font(.caption).foregroundStyle(.secondary)
+                Text(stop.name)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Menu {
+                ForEach(Self.waitChoices, id: \.self) { wait in
+                    Button(waitLabel(wait)) {
+                        if let i = stops.firstIndex(where: { $0.id == stop.id }) {
+                            stops[i].wait = wait
+                        }
+                    }
+                }
+            } label: {
+                Label(waitLabel(stop.wait), systemImage: "hourglass")
+                    .font(.caption.weight(.semibold))
+            }
+            Button {
+                stops.removeAll { $0.id == stop.id }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Remove stop \(index + 1)")
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func waitLabel(_ seconds: TimeInterval) -> String {
+        switch seconds {
+        case ..<1: return "No wait"
+        case ..<60: return "\(Int(seconds)) s"
+        default: return "\(Int(seconds / 60)) min"
+        }
+    }
+
+    // MARK: - Departure
+
+    private var departureCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { departAt != nil },
+                set: { departAt = $0 ? Self.defaultDeparture() : nil }
+            )) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Leave later").font(.subheadline.weight(.semibold))
+                    Text("Use TomTom's predicted traffic for that time.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(LocusTheme.accent)
+            if let departAt {
+                DatePicker(
+                    "Departure",
+                    selection: Binding(get: { departAt }, set: { self.departAt = $0 }),
+                    in: Date()...,
+                    displayedComponents: [.date, .hourAndMinute]
+                )
+                .font(.subheadline)
+            }
+        }
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// Next round half hour, at least 30 min from now.
+    private static func defaultDeparture() -> Date {
+        let soon = Date().addingTimeInterval(30 * 60)
+        let minutes = Calendar.current.component(.minute, from: soon)
+        let rounded = Calendar.current.date(byAdding: .minute, value: (30 - minutes % 30) % 30, to: soon) ?? soon
+        return Calendar.current.date(bySetting: .second, value: 0, of: rounded) ?? rounded
     }
 
     private func endpointRow(
@@ -163,10 +296,9 @@ struct RoutePlannerSheet: View {
     private var trafficToggle: some View {
         Toggle(isOn: $session.simulateTraffic) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Traffic").font(.subheadline.weight(.semibold))
-                Text(TomTomRouting.isConfigured
-                     ? "Live jams and speed limits from TomTom, plus random red lights. Bends are always taken slower."
-                     : "Random red lights and slow traffic. Add a TomTom key in Settings for live traffic. Bends are always taken slower.")
+                Text(session.travelMode == .drive ? "Traffic" : "Traffic lights")
+                    .font(.subheadline.weight(.semibold))
+                Text(trafficDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -174,6 +306,15 @@ struct RoutePlannerSheet: View {
         .tint(LocusTheme.accent)
         .padding(12)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var trafficDescription: String {
+        guard session.travelMode == .drive else {
+            return "Wait at real traffic lights (OpenStreetMap) when they're red."
+        }
+        return TomTomRouting.isConfigured
+            ? "Real traffic lights (OpenStreetMap), live jams and speed limits (TomTom). Bends are always taken slower."
+            : "Real traffic lights (OpenStreetMap) and random slow traffic. Add a TomTom key in Settings for live jams. Bends are always taken slower."
     }
 
     // MARK: - Apple's options
@@ -241,7 +382,7 @@ struct RoutePlannerSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: session.travelMode.icon)
-                Text("On the way").font(.headline)
+                Text(phaseTitle).font(.headline)
                 Spacer()
                 Text("\(Int(session.routeProgress * 100))%")
                     .font(.headline.monospacedDigit())
@@ -251,28 +392,129 @@ struct RoutePlannerSheet: View {
                 Image(systemName: "speedometer")
                 Text("\(Int(session.routeSpeedKmh.rounded())) km/h")
                     .monospacedDigit()
-                if session.isInTraffic {
-                    Text("· Traffic")
-                        .foregroundStyle(LocusTheme.statusWarn)
-                }
-            }
-            .font(.subheadline.weight(.semibold))
-            if routeLength > 0 {
-                Text("\(formatDistance(routeLength * (1 - session.routeProgress))) left")
-                    .font(.subheadline)
+                Spacer()
+                Text("\(formatDistance(session.routeRemaining)) left")
                     .foregroundStyle(.secondary)
             }
-            Button(role: .destructive) {
-                session.stopRoute()
-            } label: {
-                Label("Stop here", systemImage: "stop.fill")
-                    .frame(maxWidth: .infinity)
+            .font(.subheadline.weight(.semibold))
+
+            HStack {
+                Text("Max \(Int(session.routeMaxKmh)) km/h")
+                    .font(.subheadline.monospacedDigit())
+                Spacer()
+                Button {
+                    session.adjustRouteMaxSpeed(by: -10)
+                } label: {
+                    Image(systemName: "minus").frame(width: 28, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("10 km/h slower")
+                Button {
+                    session.adjustRouteMaxSpeed(by: 10)
+                } label: {
+                    Image(systemName: "plus").frame(width: 28, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("10 km/h faster")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
+
+            if session.simulateTraffic {
+                Group {
+                    if let lights = session.routeLightCount {
+                        Label("\(lights) traffic light\(lights == 1 ? "" : "s") on this route", systemImage: "light.beacon.max")
+                    } else {
+                        Label("Looking up traffic lights…", systemImage: "light.beacon.max")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    session.isRoutePaused ? session.resumeRoute() : session.pauseRoute()
+                } label: {
+                    Label(session.isRoutePaused ? "Resume" : "Pause",
+                          systemImage: session.isRoutePaused ? "play.fill" : "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                Button(role: .destructive) {
+                    session.stopRoute()
+                } label: {
+                    Label("Stop here", systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
         }
         .padding(14)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var phaseTitle: String {
+        switch session.routePhase {
+        case .driving: return "On the way"
+        case .traffic: return "Slow traffic"
+        case .redLight: return "Red light"
+        case .waiting: return "Waiting at stop"
+        case .paused: return "Paused"
+        }
+    }
+
+    // MARK: - Saved routes
+
+    private var savedSection: some View {
+        DisclosureGroup(isExpanded: $showSaved) {
+            VStack(spacing: 0) {
+                ForEach(session.savedRoutes) { route in
+                    HStack(spacing: 12) {
+                        Button {
+                            onLoadRoute(route)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: route.travelMode.icon)
+                                    .frame(width: 24)
+                                    .foregroundStyle(LocusTheme.accent)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(route.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(savedSubtitle(route))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            session.deleteRoute(route)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(LocusTheme.danger)
+                        .accessibilityLabel("Delete \(route.name)")
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            Text("Saved routes (\(session.savedRoutes.count))").font(.subheadline.weight(.semibold))
+        }
+    }
+
+    private func savedSubtitle(_ route: SavedRoute) -> String {
+        if route.path != nil { return "Drawn / imported path" }
+        let to = route.end?.name ?? "—"
+        let stops = route.stops.isEmpty ? "" : " · \(route.stops.count) stop\(route.stops.count == 1 ? "" : "s")"
+        return "to \(to)\(stops)"
     }
 
     // MARK: - More
@@ -285,6 +527,8 @@ struct RoutePlannerSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                moreButton("Save this route", icon: "bookmark", action: { showSaveAlert = true })
+                    .disabled(routeLength <= 0)
                 moreButton("Draw a path on the map", icon: "pencil.tip", action: onDraw)
                 moreButton("Import GPX", icon: "square.and.arrow.down", action: onImportGPX)
                 moreButton("Export GPX", icon: "square.and.arrow.up", action: onExportGPX)

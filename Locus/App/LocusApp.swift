@@ -1,9 +1,17 @@
 import SwiftUI
 
+/// One session / pairing store for the whole app, so Siri and Shortcuts
+/// (App Intents) drive the same spoof the map shows.
+@MainActor
+enum AppServices {
+    static let session = SpoofSession()
+    static let pairing = PairingStore()
+}
+
 @main
 struct LocusApp: App {
-    @StateObject private var session = SpoofSession()
-    @StateObject private var pairing = PairingStore()
+    @ObservedObject private var session = AppServices.session
+    @ObservedObject private var pairing = AppServices.pairing
     @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
 
     /// Map when setup finished, or when already paired outside this walkthrough.

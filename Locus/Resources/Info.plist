@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Locus</string>
+	<string>Locus+</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -39,11 +39,11 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Locus uses your real location so you can aim the map and return home after teleporting.</string>
+	<string>Locus+ uses your real location so you can aim the map and return home after teleporting.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Locus keeps a light location session alive so simulated GPS can stay active in the background.</string>
+	<string>Locus+ keeps a light location session alive so simulated GPS can stay active in the background.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Locus uses the local network to advertise as a pairable host (iOS 27 pairing) and to reach the developer tunnel (LocalDevVPN) for GPS override.</string>
+	<string>Locus+ uses the local network to advertise as a pairable host (iOS 27 pairing) and to reach the developer tunnel (LocalDevVPN) for GPS override.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotepairing._tcp</string>
@@ -105,6 +105,19 @@
 					<string>mobiledevicepair</string>
 				</array>
 			</dict>
+		</dict>
+	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Locus Plus</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Locus</string>
 		</dict>
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>

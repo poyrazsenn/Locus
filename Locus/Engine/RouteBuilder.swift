@@ -36,6 +36,8 @@ enum RouteBuilder {
         var trafficDelay: TimeInterval = 0
         /// Posted speed limits and live jams along the route (TomTom only).
         var speedZones: [SpeedZone] = []
+        /// Metres from the start where each in-between stop is reached.
+        var stopDistances: [CLLocationDistance] = []
 
         /// Apple's average speed (m/s). Main roads/highways score higher than
         /// back streets, so this is also used as the follow speed when driving.
@@ -81,6 +83,45 @@ enum RouteBuilder {
         .sorted { $0.expectedTravelTime < $1.expectedTravelTime }
         guard !options.isEmpty else { throw RouteError.noRoute(mode) }
         return options
+    }
+
+    /// Road route through From → stops → To (fastest leg each time), with
+    /// where along it each stop is. Without stops this is just `roadRoutes`.
+    static func roadRoutes(
+        through points: [CLLocationCoordinate2D],
+        mode: TravelMode
+    ) async throws -> [RouteOption] {
+        guard points.count > 2 else {
+            return try await roadRoutes(from: points[0], to: points[points.count - 1], mode: mode)
+        }
+        var coords: [CLLocationCoordinate2D] = []
+        var stopDistances: [CLLocationDistance] = []
+        var distanceSum: CLLocationDistance = 0
+        var timeSum: TimeInterval = 0
+        var names: [String] = []
+        for (i, (a, b)) in zip(points, points.dropFirst()).enumerated() {
+            try Task.checkCancellation()
+            // Two stops on the same spot: nothing to drive.
+            guard distance(a, b) > 5 else {
+                if i < points.count - 2 { stopDistances.append(length(of: coords)) }
+                continue
+            }
+            let leg = try await roadRoutes(from: a, to: b, mode: mode)[0]
+            coords.append(contentsOf: coords.isEmpty ? leg.coordinates : Array(leg.coordinates.dropFirst()))
+            distanceSum += leg.distance
+            timeSum += leg.expectedTravelTime
+            if !leg.name.isEmpty, !names.contains(leg.name) { names.append(leg.name) }
+            if i < points.count - 2 { stopDistances.append(length(of: coords)) }
+        }
+        guard coords.count >= 2 else { throw RouteError.samePlace }
+        var option = RouteOption(
+            name: names.prefix(2).joined(separator: ", "),
+            coordinates: coords,
+            distance: distanceSum,
+            expectedTravelTime: timeSum
+        )
+        option.stopDistances = stopDistances
+        return [option]
     }
 
     /// Fastest road / footpath route between two points (full polyline; the
@@ -218,10 +259,10 @@ enum GPXCodec {
         return byKind["trkpt"] ?? byKind["rtept"] ?? byKind["wpt"] ?? []
     }
 
-    static func export(_ coordinates: [CLLocationCoordinate2D], name: String = "Locus Route") -> String {
+    static func export(_ coordinates: [CLLocationCoordinate2D], name: String = "Locus+ Route") -> String {
         var body = """
         <?xml version="1.0" encoding="UTF-8"?>
-        <gpx version="1.1" creator="Locus" xmlns="http://www.topografix.com/GPX/1/1">
+        <gpx version="1.1" creator="Locus+" xmlns="http://www.topografix.com/GPX/1/1">
           <trk>
             <name>\(name.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;"))</name>
             <trkseg>

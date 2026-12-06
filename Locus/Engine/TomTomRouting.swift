@@ -48,17 +48,18 @@ enum TomTomRouting {
         }
     }
 
+    /// Route From → stops → To. `departAt` (future) plans with the traffic
+    /// TomTom predicts for that time instead of right now.
     static func route(
-        from start: CLLocationCoordinate2D,
-        to end: CLLocationCoordinate2D,
+        through points: [CLLocationCoordinate2D],
+        departAt: Date? = nil,
         key: String
     ) async throws -> RouteBuilder.RouteOption {
-        let locations = String(
-            format: "%.6f,%.6f:%.6f,%.6f",
-            start.latitude, start.longitude, end.latitude, end.longitude
-        )
+        let locations = points
+            .map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }
+            .joined(separator: ":")
         var components = URLComponents(string: "https://api.tomtom.com/maps/orbis/routing/calculateRoute/\(locations)/json")!
-        components.queryItems = [
+        var items = [
             URLQueryItem(name: "apiVersion", value: "2"),
             URLQueryItem(name: "key", value: key),
             URLQueryItem(name: "traffic", value: "live"),
@@ -67,6 +68,16 @@ enum TomTomRouting {
             URLQueryItem(name: "sectionType", value: "traffic"),
             URLQueryItem(name: "sectionType", value: "speedLimit"),
         ]
+        if let departAt, departAt > Date().addingTimeInterval(60) {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            formatter.timeZone = .current
+            items.append(URLQueryItem(name: "departAt", value: formatter.string(from: departAt)))
+        }
+        components.queryItems = items
+        // URLComponents leaves "+" (time zone offset) unescaped; the server would read it as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 20
 
@@ -89,6 +100,8 @@ enum TomTomRouting {
               let route = routes.first else { return nil }
 
         var points: [CLLocationCoordinate2D] = []
+        /// Index of the last point of each leg (= where each stop is).
+        var legEnds: [Int] = []
         for leg in route["legs"] as? [[String: Any]] ?? [] {
             var legPoints: [CLLocationCoordinate2D] = []
             if let raw = leg["points"] as? [[String: Any]] {
@@ -101,6 +114,7 @@ enum TomTomRouting {
                 legPoints = decodePolyline(encoded, precision: precision)
             }
             points.append(contentsOf: legPoints)
+            legEnds.append(points.count - 1)
         }
         guard points.count >= 2 else { return nil }
 
@@ -135,7 +149,7 @@ enum TomTomRouting {
         let length = number(summary["lengthInMeters"]) ?? cumulative.last ?? 0
         let time = number(summary["travelTimeInSeconds"]) ?? 0
         let delay = number(summary["trafficDelayInSeconds"]) ?? 0
-        return RouteBuilder.RouteOption(
+        var option = RouteBuilder.RouteOption(
             name: "TomTom · live traffic",
             coordinates: points,
             distance: length,
@@ -143,6 +157,8 @@ enum TomTomRouting {
             trafficDelay: delay,
             speedZones: zones
         )
+        option.stopDistances = legEnds.dropLast().map { cumulative[max(0, $0)] }
+        return option
     }
 
     /// The speed limit field's exact name isn't documented for v2, so take the

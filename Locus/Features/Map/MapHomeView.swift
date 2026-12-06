@@ -2,7 +2,7 @@ import MapKit
 import SwiftUI
 
 private enum RoutePickTarget {
-    case start, end
+    case start, end, stop
 }
 
 struct MapHomeView: View {
@@ -31,6 +31,10 @@ struct MapHomeView: View {
     @State private var customRoute = false
     @State private var routeStartName: String?
     @State private var routeEndName: String?
+    /// Stops between From and To, in order.
+    @State private var routeStops: [RouteStop] = []
+    /// Plan with the traffic expected at this time (TomTom); nil = now.
+    @State private var departAt: Date?
     @State private var pinSelected = false
     @State private var isDraggingPin = false
     @State private var suppressNextMapTap = false
@@ -124,6 +128,10 @@ struct MapHomeView: View {
                         Marker("End", systemImage: "flag.checkered", coordinate: routeEnd)
                             .tint(.red)
                     }
+                    ForEach(Array(routeStops.enumerated()), id: \.element.id) { index, stop in
+                        Marker("Stop \(index + 1)", monogram: Text("\(index + 1)"), coordinate: stop.coordinate)
+                            .tint(.orange)
+                    }
                     if drawnPath.count > 1 {
                         MapPolyline(coordinates: drawnPath)
                             .stroke(LocusTheme.accentSecondary, style: StrokeStyle(lineWidth: 4, dash: [6, 4]))
@@ -167,6 +175,9 @@ struct MapHomeView: View {
                 routeOptions: routeOptions,
                 selectedRouteID: selectedRouteID,
                 routeNote: routeNote,
+                stops: $routeStops,
+                departAt: $departAt,
+                canPlanDeparture: session.travelMode == .drive && TomTomRouting.isConfigured,
                 onPickFrom: { beginPicking(.start) },
                 onResetFrom: {
                     routeStart = nil
@@ -174,13 +185,16 @@ struct MapHomeView: View {
                     customRoute = false
                 },
                 onPickTo: { beginPicking(.end) },
+                onAddStop: { beginPicking(.stop) },
                 onSwap: swapEndpoints,
                 onSelectRoute: selectRoute,
                 onStart: playRoute,
                 onDraw: beginDrawing,
                 onImportGPX: { showGPXImporter = true },
                 onExportGPX: exportGPX,
-                onClear: clearRoute
+                onClear: clearRoute,
+                onSaveRoute: saveCurrentRoute,
+                onLoadRoute: loadSavedRoute
             )
             // Re-route automatically whenever From, To or the mode changes.
             .task(id: routeKey) {
@@ -208,12 +222,18 @@ struct MapHomeView: View {
             case .end:
                 routeEnd = coord
                 routeEndName = nil
+            case .stop:
+                let stop = RouteStop(name: coordText(coord), coordinate: coord)
+                routeStops.append(stop)
+                lookUpStopName(for: stop)
             }
             customRoute = false
             routePickTarget = nil
             routeMessage = nil
             showRouteSheet = true
-            lookUpName(for: coord, target: target)
+            if target != .stop {
+                lookUpName(for: coord, target: target)
+            }
             return
         }
         if drawMode {
@@ -321,9 +341,11 @@ struct MapHomeView: View {
 
     private func pickBanner(_ target: RoutePickTarget) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "flag.fill")
-                .foregroundStyle(target == .start ? Color.green : Color.red)
-            Text("Tap the map to set the route \(target == .start ? "start" : "end")")
+            Image(systemName: target == .stop ? "mappin.circle.fill" : "flag.fill")
+                .foregroundStyle(target == .start ? Color.green : target == .end ? Color.red : Color.orange)
+            Text(target == .stop
+                 ? "Tap the map to add a stop"
+                 : "Tap the map to set the route \(target == .start ? "start" : "end")")
                 .font(.subheadline.weight(.semibold))
             Spacer(minLength: 0)
             Button("Cancel") {
@@ -378,13 +400,21 @@ struct MapHomeView: View {
 
     private var routeProgressBanner: some View {
         HStack(spacing: 10) {
-            Image(systemName: session.travelMode.icon)
+            Image(systemName: routePhaseIcon)
+                .foregroundStyle(routePhaseColor)
             ProgressView(value: session.routeProgress)
             Text("\(Int(session.routeSpeedKmh.rounded())) km/h")
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(session.isInTraffic ? LocusTheme.statusWarn : .primary)
+                .foregroundStyle(routePhaseColor)
             Text("\(Int(session.routeProgress * 100))%")
                 .font(.caption.monospacedDigit())
+            Button {
+                session.isRoutePaused ? session.resumeRoute() : session.pauseRoute()
+            } label: {
+                Image(systemName: session.isRoutePaused ? "play.fill" : "pause.fill")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(session.isRoutePaused ? "Resume route" : "Pause route")
             Button {
                 session.stopRoute()
             } label: {
@@ -397,6 +427,24 @@ struct MapHomeView: View {
         .padding(12)
         .locusGlass(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var routePhaseIcon: String {
+        switch session.routePhase {
+        case .driving: return session.travelMode.icon
+        case .traffic: return "car.2.fill"
+        case .redLight: return "light.beacon.max.fill"
+        case .waiting: return "mappin.circle.fill"
+        case .paused: return "pause.circle.fill"
+        }
+    }
+
+    private var routePhaseColor: Color {
+        switch session.routePhase {
+        case .driving: return .primary
+        case .traffic, .waiting, .paused: return LocusTheme.statusWarn
+        case .redLight: return LocusTheme.statusBad
+        }
     }
 
     private var mapChromeButtons: some View {
@@ -526,7 +574,9 @@ struct MapHomeView: View {
     private var routeKey: String {
         let from = routeStart.map(coordText) ?? "here"
         let to = routeDestination.map(coordText) ?? "none"
-        return "\(from)|\(to)|\(session.travelMode.rawValue)|\(customRoute)"
+        let stops = routeStops.map { coordText($0.coordinate) }.joined(separator: ";")
+        let depart = departAt.map { String(Int($0.timeIntervalSince1970 / 60)) } ?? "now"
+        return "\(from)|\(stops)|\(to)|\(session.travelMode.rawValue)|\(customRoute)|\(depart)"
     }
 
     private func autoBuildRoute() {
@@ -544,6 +594,8 @@ struct MapHomeView: View {
             return
         }
         let mode = session.travelMode
+        let points = [start] + routeStops.map(\.coordinate) + [end]
+        let depart = departAt
         routeBuildTask?.cancel()
         routeMessage = nil
         isRouting = true
@@ -553,16 +605,16 @@ struct MapHomeView: View {
                 var note: String?
                 // Driving with a TomTom key: live traffic + speed limits.
                 if mode == .drive, let key = TomTomRouting.apiKey,
-                   RouteBuilder.distance(start, end) > 5 {
+                   RouteBuilder.length(of: points) > 5 {
                     do {
-                        options = [try await TomTomRouting.route(from: start, to: end, key: key)]
+                        options = [try await TomTomRouting.route(through: points, departAt: depart, key: key)]
                     } catch {
                         guard !Task.isCancelled else { return }
                         note = "\(error.localizedDescription) Using Apple Maps without live traffic."
                     }
                 }
                 if options.isEmpty {
-                    options = try await RouteBuilder.roadRoutes(from: start, to: end, mode: mode)
+                    options = try await RouteBuilder.roadRoutes(through: points, mode: mode)
                 }
                 guard !Task.isCancelled else { return }
                 routeOptions = options
@@ -590,6 +642,7 @@ struct MapHomeView: View {
         routeStartName = routeEnd == nil ? pinPlaceName : routeEndName
         routeEnd = newEnd
         routeEndName = newEndName
+        routeStops.reverse()
         customRoute = false
     }
 
@@ -648,6 +701,16 @@ struct MapHomeView: View {
         }
     }
 
+    private func lookUpStopName(for stop: RouteStop) {
+        Task { @MainActor in
+            let location = CLLocation(latitude: stop.latitude, longitude: stop.longitude)
+            guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first,
+                  let name = placemark.name ?? placemark.locality,
+                  let index = routeStops.firstIndex(where: { $0.id == stop.id }) else { return }
+            routeStops[index].name = name
+        }
+    }
+
     private func coordText(_ c: CLLocationCoordinate2D) -> String {
         String(format: "%.5f, %.5f", c.latitude, c.longitude)
     }
@@ -698,6 +761,8 @@ struct MapHomeView: View {
         routeEnd = nil
         routeStartName = nil
         routeEndName = nil
+        routeStops = []
+        departAt = nil
         customRoute = false
         routeMessage = nil
     }
@@ -726,10 +791,18 @@ struct MapHomeView: View {
             routeEnd = pin
             routeEndName = pinPlaceName
         }
-        let zones = customRoute
-            ? []
-            : (routeOptions.first(where: { $0.id == selectedRouteID })?.speedZones ?? [])
-        session.followRoute(path, speed: followSpeed, zones: zones, pairing: pairing)
+        let option = customRoute ? nil : routeOptions.first(where: { $0.id == selectedRouteID })
+        let stops = zip(option?.stopDistances ?? [], routeStops).map { distance, stop in
+            RouteHalt(distance: distance, kind: .waypoint(wait: stop.wait))
+        }
+        session.followRoute(
+            path,
+            speed: followSpeed,
+            zones: option?.speedZones ?? [],
+            stops: stops,
+            title: toTitle,
+            pairing: pairing
+        )
         if session.isFollowingRoute {
             showRouteSheet = false
         } else if let error = session.lastError {
@@ -737,6 +810,49 @@ struct MapHomeView: View {
             routeMessage = error
             session.lastError = nil
         }
+    }
+
+    private func saveCurrentRoute(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        func place(_ c: CLLocationCoordinate2D?, _ title: String?) -> SavedPlace? {
+            c.map { SavedPlace(name: title ?? coordText($0), latitude: $0.latitude, longitude: $0.longitude) }
+        }
+        let route = SavedRoute(
+            name: trimmed,
+            mode: session.travelMode.rawValue,
+            start: place(routeStart, routeStartName),
+            end: customRoute ? nil : place(routeDestination, toTitle),
+            stops: customRoute ? [] : routeStops,
+            path: customRoute ? routeCoords.map { [$0.latitude, $0.longitude] } : nil
+        )
+        session.saveRoute(route)
+    }
+
+    private func loadSavedRoute(_ route: SavedRoute) {
+        routeBuildTask?.cancel()
+        session.travelMode = route.travelMode
+        departAt = nil
+        if let path = route.pathCoordinates, path.count >= 2 {
+            routeStart = nil
+            routeEnd = nil
+            routeStartName = nil
+            routeEndName = nil
+            routeStops = []
+            customRoute = true
+            setRoute(path)
+            isRouting = false
+            routeMessage = nil
+            return
+        }
+        // Road route: set the points; the sheet re-routes with fresh traffic.
+        customRoute = false
+        routeStart = route.start?.coordinate
+        routeStartName = route.start?.name
+        routeEnd = route.end?.coordinate
+        routeEndName = route.end?.name
+        routeStops = route.stops.map { RouteStop(name: $0.name, coordinate: $0.coordinate, wait: $0.wait) }
+        routeMessage = nil
     }
 
     private func importGPX(_ url: URL) {
@@ -748,6 +864,7 @@ struct MapHomeView: View {
             routeEnd = nil
             routeStartName = nil
             routeEndName = nil
+            routeStops = []
             customRoute = true
             setRoute(coords)
             if let first = coords.first {
@@ -768,7 +885,7 @@ struct MapHomeView: View {
             return
         }
         let gpx = GPXCodec.export(path)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Locus-Route.gpx")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("LocusPlus-Route.gpx")
         do {
             try gpx.data(using: .utf8)?.write(to: url)
             let av = UIActivityViewController(activityItems: [url], applicationActivities: nil)
